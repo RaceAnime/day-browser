@@ -162,12 +162,44 @@ private data class BrowserTab(
     val canGoForward: Boolean = false
 )
 
+private data class PopularAddon(
+    val name: String,
+    val desc: String,
+    val pageUrl: String,
+    val xpiUrl: String
+)
+
 private val POPULAR_ADDONS = listOf(
-    Triple("uBlock Origin", "Best-in-class ad & tracker blocker", "https://addons.mozilla.org/en-US/android/addon/ublock-origin/"),
-    Triple("Dark Reader", "Force elegant dark mode on any site", "https://addons.mozilla.org/en-US/android/addon/darkreader/"),
-    Triple("Privacy Badger", "Auto-blocks invisible trackers", "https://addons.mozilla.org/en-US/android/addon/privacy-badger17/"),
-    Triple("SponsorBlock", "Auto-skip sponsored video segments", "https://addons.mozilla.org/en-US/android/addon/sponsorblock/"),
-    Triple("Violentmonkey", "Run custom userscripts", "https://addons.mozilla.org/en-US/android/addon/violentmonkey/")
+    PopularAddon(
+        "uBlock Origin",
+        "Best-in-class ad & tracker blocker",
+        "https://addons.mozilla.org/en-US/android/addon/ublock-origin/",
+        "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+    ),
+    PopularAddon(
+        "Dark Reader",
+        "Force elegant dark mode on any site",
+        "https://addons.mozilla.org/en-US/android/addon/darkreader/",
+        "https://addons.mozilla.org/firefox/downloads/latest/darkreader/latest.xpi"
+    ),
+    PopularAddon(
+        "Privacy Badger",
+        "Auto-blocks invisible trackers",
+        "https://addons.mozilla.org/en-US/android/addon/privacy-badger17/",
+        "https://addons.mozilla.org/firefox/downloads/latest/privacy-badger17/latest.xpi"
+    ),
+    PopularAddon(
+        "SponsorBlock",
+        "Auto-skip sponsored video segments",
+        "https://addons.mozilla.org/en-US/android/addon/sponsorblock/",
+        "https://addons.mozilla.org/firefox/downloads/latest/sponsorblock/latest.xpi"
+    ),
+    PopularAddon(
+        "Violentmonkey",
+        "Run custom userscripts",
+        "https://addons.mozilla.org/en-US/android/addon/violentmonkey/",
+        "https://addons.mozilla.org/firefox/downloads/latest/violentmonkey/latest.xpi"
+    )
 )
 
 private fun resolveInputToUrl(raw: String, engine: SearchEngine): String {
@@ -300,7 +332,10 @@ private fun DayBrowserRoot(
     val sessionBlocked by DayGeckoEngine.blockedSessionCount.collectAsState()
     val installedAddons by DayGeckoEngine.addons.collectAsState()
     val addonMessage by DayGeckoEngine.addonMessage.collectAsState()
+    val addonStatus by DayGeckoEngine.addonStatus.collectAsState()
+    val pendingInstall by DayGeckoEngine.pendingInstall.collectAsState()
     val downloads by DownloadEngine.tasks.collectAsState()
+    var allowPrivateAddon by remember { mutableStateOf(true) }
 
     val tabs = remember { mutableStateListOf<BrowserTab>() }
     var activeTabId by remember { mutableStateOf("") }
@@ -1008,10 +1043,20 @@ private fun DayBrowserRoot(
                     }
                 }
                 Text(
-                    "Powered by Mozilla GeckoView — real Firefox WebExtensions install straight from addons.mozilla.org or local .xpi files.",
+                    "Powered by Mozilla GeckoView — tap Install for 1-click setup, browse addons.mozilla.org, or pick a local .xpi file.",
                     fontSize = 12.sp,
                     color = palette.muted
                 )
+                if (!addonStatus.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.goldSoft,
+                        border = BorderStroke(1.dp, palette.gold.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(addonStatus!!, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.gold, modifier = Modifier.padding(10.dp))
+                    }
+                }
                 if (installedAddons.isNotEmpty()) {
                     Text("Installed (${installedAddons.size})", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.gold)
                     installedAddons.forEach { a ->
@@ -1022,11 +1067,21 @@ private fun DayBrowserRoot(
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(palette.surfaceElevated)
                                 .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    val optUrl = a.extension.metaData.optionsPageUrl
+                                    if (!optUrl.isNullOrBlank()) {
+                                        navigate(optUrl)
+                                        showAddons = false
+                                    } else {
+                                        Toast.makeText(context, "${a.name} has no options page", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("${a.name} ${a.version}", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink)
-                                if (a.description.isNotBlank()) Text(a.description, fontSize = 11.sp, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val hint = if (!a.extension.metaData.optionsPageUrl.isNullOrBlank()) "Tap to open dashboard / settings" else a.description
+                                if (hint.isNotBlank()) Text(hint, fontSize = 11.sp, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             Switch(checked = a.enabled, onCheckedChange = { DayGeckoEngine.toggleAddon(a, it) })
                             IconButton(onClick = { DayGeckoEngine.uninstallAddon(a) }) {
@@ -1036,7 +1091,8 @@ private fun DayBrowserRoot(
                     }
                 }
                 Text("Recommended Add-ons", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = palette.gold)
-                POPULAR_ADDONS.forEach { (name, desc, url) ->
+                POPULAR_ADDONS.forEach { addon ->
+                    val already = installedAddons.any { it.name.equals(addon.name, ignoreCase = true) }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -1045,16 +1101,31 @@ private fun DayBrowserRoot(
                             .background(palette.surfaceElevated)
                             .border(1.dp, palette.border, RoundedCornerShape(14.dp))
                             .clickable {
-                                navigate(url)
+                                navigate(addon.pageUrl)
                                 showAddons = false
                             }
                             .padding(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink)
-                            Text(desc, fontSize = 11.sp, color = palette.muted)
+                            Text(addon.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink)
+                            Text(addon.desc, fontSize = 11.sp, color = palette.muted)
                         }
-                        Text("Get", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.gold)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (already) palette.goldSoft else palette.gold)
+                                .clickable(enabled = !already) {
+                                    DayGeckoEngine.installAddonFromUri(addon.xpiUrl)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                if (already) "Added" else "Install",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = if (already) palette.gold else palette.onGold
+                            )
+                        }
                     }
                 }
                 Box(
@@ -1073,6 +1144,50 @@ private fun DayBrowserRoot(
                 }
             }
         }
+    }
+
+    // === ROYAL GOLD ADD-ON PERMISSION DIALOG ===
+    pendingInstall?.let { req ->
+        LaunchedEffect(req.name) { allowPrivateAddon = true }
+        AlertDialog(
+            onDismissRequest = { DayGeckoEngine.resolveInstallPrompt(false, false) },
+            containerColor = palette.surface,
+            title = {
+                Text("Install ${req.name}?", fontWeight = FontWeight.Bold, color = palette.ink)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (req.version.isNotBlank()) {
+                        Text("Version ${req.version}", fontSize = 12.sp, color = palette.gold, fontWeight = FontWeight.SemiBold)
+                    }
+                    val permsSummary = (req.permissions + req.origins).distinct().take(12)
+                    if (permsSummary.isNotEmpty()) {
+                        Text("Requested permissions:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                        Text(
+                            permsSummary.joinToString("\n") { "• $it" },
+                            fontSize = 11.sp,
+                            color = palette.muted,
+                            maxLines = 8,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Allow in Private Tabs", fontSize = 13.sp, color = palette.ink, modifier = Modifier.weight(1f))
+                        Switch(checked = allowPrivateAddon, onCheckedChange = { allowPrivateAddon = it })
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { DayGeckoEngine.resolveInstallPrompt(true, allowPrivateAddon) }) {
+                    Text("Install", color = palette.gold, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { DayGeckoEngine.resolveInstallPrompt(false, false) }) {
+                    Text("Cancel", color = palette.muted)
+                }
+            }
+        )
     }
 
     // === DAY SHIELD & PRIVACY (BLOCKERS + DoH + PROXY) SHEET ===

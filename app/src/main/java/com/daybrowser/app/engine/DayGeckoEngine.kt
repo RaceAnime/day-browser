@@ -11,7 +11,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
+import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.ContentBlocking
+import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
@@ -19,6 +21,14 @@ import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
 import java.io.File
+
+data class PendingAddonInstall(
+    val name: String,
+    val version: String,
+    val permissions: List<String>,
+    val origins: List<String>,
+    val result: GeckoResult<WebExtension.PermissionPromptResponse>
+)
 
 data class InstalledAddon(
     val id: String,
@@ -57,6 +67,12 @@ object DayGeckoEngine {
     private val _addonMessage = MutableStateFlow<String?>(null)
     val addonMessage: StateFlow<String?> = _addonMessage
 
+    private val _addonStatus = MutableStateFlow<String?>(null)
+    val addonStatus: StateFlow<String?> = _addonStatus
+
+    private val _pendingInstall = MutableStateFlow<PendingAddonInstall?>(null)
+    val pendingInstall: StateFlow<PendingAddonInstall?> = _pendingInstall
+
     private var onTotalBlockedInc: (() -> Unit)? = null
 
     fun getOrCreateRuntime(
@@ -93,9 +109,50 @@ object DayGeckoEngine {
 
         val created = GeckoRuntime.create(context.applicationContext, rtSettings)
         runtime = created
+        setupAddonPromptDelegate(created)
         installDayShield(created)
         refreshAddons()
         return created
+    }
+
+    private fun setupAddonPromptDelegate(rt: GeckoRuntime) {
+        rt.webExtensionController.promptDelegate = object : WebExtensionController.PromptDelegate {
+            override fun onInstallPromptRequest(
+                extension: WebExtension,
+                permissions: Array<out String>,
+                origins: Array<out String>
+            ): GeckoResult<WebExtension.PermissionPromptResponse> {
+                val res = GeckoResult<WebExtension.PermissionPromptResponse>()
+                _pendingInstall.value = PendingAddonInstall(
+                    name = extension.metaData.name ?: extension.id,
+                    version = extension.metaData.version ?: "",
+                    permissions = permissions.toList(),
+                    origins = origins.toList(),
+                    result = res
+                )
+                return res
+            }
+
+            override fun onUpdatePrompt(
+                currentlyInstalled: WebExtension,
+                updatedExtension: WebExtension,
+                newPermissions: Array<out String>,
+                newOrigins: Array<out String>
+            ): GeckoResult<AllowOrDeny> {
+                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+            }
+        }
+    }
+
+    fun resolveInstallPrompt(allow: Boolean, allowPrivate: Boolean) {
+        val pending = _pendingInstall.value ?: return
+        _pendingInstall.value = null
+        pending.result.complete(
+            WebExtension.PermissionPromptResponse(allow, allow && allowPrivate)
+        )
+        if (!allow) {
+            _addonStatus.value = "Cancelled ${pending.name}"
+        }
     }
 
     /**
@@ -264,14 +321,21 @@ object DayGeckoEngine {
 
     fun installAddonFromUri(uri: String) {
         val rt = runtime ?: return
+        _addonStatus.value = "Downloading & verifying add-on…"
         _addonMessage.value = "Installing add-on…"
         rt.webExtensionController.install(uri).accept(
             { ext ->
-                _addonMessage.value = "Installed ${ext?.metaData?.name ?: "add-on"}!"
+                val name = ext?.metaData?.name ?: "add-on"
+                val ver = ext?.metaData?.version.orEmpty()
+                val msg = "Installed $name $ver!"
+                _addonStatus.value = msg
+                _addonMessage.value = msg
                 refreshAddons()
             },
             { err ->
-                _addonMessage.value = "Install failed: ${err?.localizedMessage ?: "Unsupported or unsigned .xpi"}"
+                val msg = "Install failed: ${err?.localizedMessage ?: "Unsupported or cancelled .xpi"}"
+                _addonStatus.value = msg
+                _addonMessage.value = msg
             }
         )
     }
