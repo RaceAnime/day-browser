@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/sovereign-symbol.png" width="88" alt="Great Love Sovereign" />
+  <img src="assets/app-icon.png" width="96" alt="Day Browser icon" />
 </p>
 
 <h1 align="center">Day Browser</h1>
