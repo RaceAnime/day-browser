@@ -14,8 +14,8 @@ android {
         applicationId = "com.daybrowser.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1200
-        versionName = "1.2.0"
+        versionCode = 1300
+        versionName = "1.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

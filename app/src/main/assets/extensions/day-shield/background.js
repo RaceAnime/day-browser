@@ -1,4 +1,4 @@
-// Day Shield & Deep Media Grabber v1.2.0 — 100% original WebExtension for Day Browser
+// Day Shield & Deep Media Grabber v1.3.0 — Per-tab isolation + thumbnails + Rescan
 // Made with love by Great Love Sovereign
 
 let port = null;
@@ -55,54 +55,22 @@ const JUNK_EXT_RE = /\.(ts|m4s|m4f|cmfv|cmfa|key|vtt|srt|ass|ssa|png|jpg|jpeg|we
 const SEGMENT_PATH_RE = /\/(seg|segment|chunk|frag|fragment|media-\d+|video\d+\.ts|audio\d+\.ts)[-_]?\d*/i;
 const AD_PATH_RE = /(\/ads\/|\/adserver|\/pagead|\/popunder|\/doubleclick|\/track\?|\/pixel\?)/i;
 
-// Full modern resolution/codec map for direct videoplayback streams
 const ITAG_LABELS = {
-  "18": "360p MP4",
-  "22": "720p MP4",
-  "37": "1080p MP4",
-  "133": "240p Video",
-  "134": "360p Video",
-  "135": "480p Video",
-  "136": "720p Video",
-  "137": "1080p Video",
-  "139": "48k Audio M4A",
-  "140": "128k Audio M4A",
-  "141": "256k Audio M4A",
-  "160": "144p Video",
-  "242": "240p WebM",
-  "243": "360p WebM",
-  "244": "480p WebM",
-  "247": "720p WebM",
-  "248": "1080p WebM",
-  "249": "Audio WebM",
-  "250": "Audio WebM",
-  "251": "HQ Audio WebM",
-  "271": "1440p WebM",
-  "278": "144p WebM",
-  "298": "720p60 MP4",
-  "299": "1080p60 MP4",
-  "302": "720p60 WebM",
-  "303": "1080p60 WebM",
-  "308": "1440p60 WebM",
-  "313": "2160p (4K) WebM",
-  "315": "2160p60 (4K) WebM",
-  "394": "144p AV1",
-  "395": "240p AV1",
-  "396": "360p AV1",
-  "397": "480p AV1",
-  "398": "720p AV1",
-  "399": "1080p AV1",
-  "400": "1440p AV1",
-  "401": "2160p (4K) AV1",
-  "598": "144p WebM",
-  "605": "360p HLS",
-  "606": "480p HLS",
-  "609": "720p HLS",
-  "614": "1080p HLS",
-  "616": "1080p Premium"
+  "18": "360p MP4", "22": "720p MP4", "37": "1080p MP4",
+  "133": "240p Video", "134": "360p Video", "135": "480p Video", "136": "720p Video", "137": "1080p Video",
+  "139": "48k Audio M4A", "140": "128k Audio M4A", "141": "256k Audio M4A", "160": "144p Video",
+  "242": "240p WebM", "243": "360p WebM", "244": "480p WebM", "247": "720p WebM", "248": "1080p WebM",
+  "249": "Audio WebM", "250": "Audio WebM", "251": "HQ Audio WebM",
+  "271": "1440p WebM", "278": "144p WebM",
+  "298": "720p60 MP4", "299": "1080p60 MP4", "302": "720p60 WebM", "303": "1080p60 WebM",
+  "308": "1440p60 WebM", "313": "2160p (4K) WebM", "315": "2160p60 (4K) WebM",
+  "394": "144p AV1", "395": "240p AV1", "396": "360p AV1", "397": "480p AV1",
+  "398": "720p AV1", "399": "1080p AV1", "400": "1440p AV1", "401": "2160p (4K) AV1",
+  "598": "144p WebM", "605": "360p HLS", "606": "480p HLS", "609": "720p HLS", "614": "1080p HLS", "616": "1080p Premium"
 };
 
-const seenMedia = new Map(); // normalizedUrl -> { size, label }
+const seenByTab = new Map();       // tabId -> Map(url -> {size, label})
+const tabMeta = new Map();         // tabId -> { url, title, thumb }
 const reqHeadersCache = new Map(); // url -> { referer, origin, cookie }
 let blockedCount = 0;
 
@@ -138,7 +106,6 @@ function normalizeStreamUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (u.pathname.includes("/videoplayback")) {
-      // Strip byte-range / streaming chunk params so downloader fetches the full stream
       ["range", "rbuf", "rn", "alr", "ump", "srfvp"].forEach((k) => u.searchParams.delete(k));
       return u.toString();
     }
@@ -150,7 +117,6 @@ function normalizeStreamUrl(rawUrl) {
 
 function isSegmentOrJunk(url, mime, sizeBytes) {
   const m = (mime || "").toLowerCase();
-  // Individual HLS/DASH chunks are NEVER standalone videos — grab the .m3u8/.mpd master playlist instead!
   if (m === "video/mp2t" || m === "audio/mp2t" || m === "video/iso.segment" || m === "audio/iso.segment") {
     return true;
   }
@@ -158,11 +124,9 @@ function isSegmentOrJunk(url, mime, sizeBytes) {
   if (!isPlaylist) {
     if (JUNK_EXT_RE.test(url)) return true;
     if (SEGMENT_PATH_RE.test(url) && !url.includes("/videoplayback")) return true;
-    // Skip tiny beacons, error stubs, and 1-second sound effects (< 150 KB when size is known)
     if (sizeBytes > 0 && sizeBytes < 150 * 1024 && !m.startsWith("audio/")) return true;
     if (sizeBytes > 0 && sizeBytes < 20 * 1024 && m.startsWith("audio/")) return true;
   }
-  // Reject tiny empty/broken playlist stubs (valid m3u8/mpd is > 40 bytes)
   if (isPlaylist && sizeBytes > 0 && sizeBytes < 40) return true;
   return false;
 }
@@ -199,7 +163,7 @@ function deriveStreamInfo(url, mime, sizeBytes, explicitLabel) {
   return { mime: finalMime, size, label };
 }
 
-function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, reqHdrs) {
+function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, tabId, thumbUrl) {
   if (!config.mediaGrabberEnabled || !rawUrl) return;
   if (!/^https?:\/\//i.test(rawUrl)) return;
   if (rawUrl.length > 16384) return;
@@ -209,23 +173,36 @@ function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, 
   const info = deriveStreamInfo(url, mime, sizeBytes, explicitLabel);
   if (isSegmentOrJunk(url, info.mime, info.size)) return;
 
-  const prev = seenMedia.get(url);
-  if (prev && (info.size <= prev.size || info.size < 0) && (!info.label || prev.label)) {
+  const tid = typeof tabId === "number" && tabId >= 0 ? tabId : -1;
+  let seen = seenByTab.get(tid);
+  if (!seen) {
+    seen = new Map();
+    seenByTab.set(tid, seen);
+  }
+  const prev = seen.get(url);
+  if (prev && (info.size <= prev.size || info.size < 0) && (!info.label || prev.label) && (!thumbUrl || prev.thumb)) {
     return;
   }
-  if (seenMedia.size > 1000) seenMedia.clear();
-  seenMedia.set(url, { size: info.size, label: info.label });
+  if (seen.size > 200) seen.clear();
+  seen.set(url, { size: info.size, label: info.label, thumb: thumbUrl || (prev && prev.thumb) || "" });
 
-  const cached = reqHdrs || reqHeadersCache.get(rawUrl) || reqHeadersCache.get(url) || {};
+  const cached = reqHeadersCache.get(rawUrl) || reqHeadersCache.get(url) || {};
+  const tMeta = tabMeta.get(tid) || {};
+  const page = sourcePage || tMeta.url || cached.referer || "";
+  const finalTitle = title || tMeta.title || "";
+  const finalThumb = thumbUrl || tMeta.thumb || "";
+
   safePost({
     type: "media",
     url: url,
     mime: info.mime,
     size: info.size,
-    page: sourcePage || cached.referer || "",
-    title: title || "",
+    page: page,
+    title: finalTitle,
     label: info.label,
-    referer: cached.referer || sourcePage || "",
+    thumb: finalThumb,
+    tabId: tid,
+    referer: cached.referer || page,
     origin: cached.origin || "",
     cookie: cached.cookie || ""
   });
@@ -240,21 +217,56 @@ function handleNativeCommand(msg) {
       cookieBlockerEnabled: Boolean(msg.cookieBlockerEnabled)
     };
   } else if (msg.type === "clear_media") {
-    seenMedia.clear();
+    seenByTab.clear();
   } else if (msg.type === "reset_stats") {
     blockedCount = 0;
   } else if (msg.type === "rescan") {
-    browser.tabs.query({ active: true }).then((tabs) => {
+    // Clear dedup cache so Rescan ALWAYS re-emits fresh streams with updated headers/thumbnails!
+    seenByTab.clear();
+    const targetUrl = msg.pageUrl || "";
+    browser.tabs.query({}).then((tabs) => {
+      let sent = 0;
       for (const tab of tabs) {
-        if (tab.id != null) {
+        if (tab.id == null) continue;
+        // Prefer matching URL if given, otherwise scan every open web tab
+        if (targetUrl && tab.url && tab.url !== targetUrl && tabs.length > 1) continue;
+        sent++;
+        browser.tabs.sendMessage(tab.id, { type: "rescan_media" }).catch(() => {});
+        // Also re-inject content.js in case page loaded before extension attached
+        browser.tabs.executeScript(tab.id, { file: "content.js", allFrames: true, runAt: "document_idle" }).catch(() => {});
+      }
+      if (sent === 0) {
+        for (const tab of tabs) {
+          if (tab.id == null) continue;
           browser.tabs.sendMessage(tab.id, { type: "rescan_media" }).catch(() => {});
         }
       }
+      safePost({ type: "rescan_ack", tabs: sent });
     }).catch(() => {});
   }
 }
 
-// Capture Referer/Origin/Cookie for real media URLs so HLS & protected CDNs download full video (never 30-byte 403!)
+// Track main_frame navigations to keep per-tab media cleanly isolated
+browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url) {
+    const prev = tabMeta.get(tabId);
+    if (!prev || prev.url !== changeInfo.url) {
+      seenByTab.delete(tabId);
+      tabMeta.set(tabId, { url: changeInfo.url, title: tab.title || "", thumb: "" });
+    }
+  } else if (changeInfo.title) {
+    const prev = tabMeta.get(tabId) || { url: tab.url || "", title: "", thumb: "" };
+    prev.title = changeInfo.title;
+    tabMeta.set(tabId, prev);
+  }
+});
+
+browser.tabs.onRemoved.addListener((tabId) => {
+  seenByTab.delete(tabId);
+  tabMeta.delete(tabId);
+});
+
+// Capture Referer/Origin/Cookie for real media URLs so HLS & protected CDNs download full video
 browser.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (!config.mediaGrabberEnabled || !details.requestHeaders) return;
@@ -276,7 +288,7 @@ browser.webRequest.onBeforeSendHeaders.addListener(
   ["requestHeaders"]
 );
 
-// Request-level ad/tracker blocking + instant URL-based stream capture
+// Request-level ad/tracker blocking + instant URL stream capture
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
     const url = details.url || "";
@@ -292,7 +304,7 @@ browser.webRequest.onBeforeRequest.addListener(
 
     if (config.mediaGrabberEnabled) {
       if (url.includes("/videoplayback") || url.includes("googlevideo.com/")) {
-        reportMedia(url, "", -1, details.originUrl || details.documentUrl || "", "", "");
+        reportMedia(url, "", -1, details.originUrl || details.documentUrl || "", "", "", details.tabId, "");
       } else if (PLAYLIST_RE.test(url) || MEDIA_EXT_RE.test(url)) {
         const m = url.match(MEDIA_EXT_RE);
         const ext = m ? m[1].toLowerCase() : "";
@@ -301,7 +313,7 @@ browser.webRequest.onBeforeRequest.addListener(
           ext === "mpd" ? "application/dash+xml" :
           ["mp3", "m4a", "aac", "ogg", "oga", "wav", "flac"].includes(ext) ? `audio/${ext}` :
           `video/${ext || "mp4"}`;
-        reportMedia(url, guessMime, -1, details.originUrl || details.documentUrl || "", "", "");
+        reportMedia(url, guessMime, -1, details.originUrl || details.documentUrl || "", "", "", details.tabId, "");
       }
     }
     return {};
@@ -310,7 +322,7 @@ browser.webRequest.onBeforeRequest.addListener(
   ["blocking"]
 );
 
-// Header-level MIME, Content-Length & Content-Range sniffing (skips .ts/iso.segment chunks!)
+// Header-level MIME, Content-Length & Content-Range sniffing
 browser.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (!config.mediaGrabberEnabled || !details.responseHeaders) return;
@@ -342,7 +354,7 @@ browser.webRequest.onHeadersReceived.addListener(
         MEDIA_EXT_RE.test(details.url || ""));
 
     if (isMediaMime) {
-      reportMedia(details.url, ctype, finalSize, details.originUrl || details.documentUrl || "", "", "");
+      reportMedia(details.url, ctype, finalSize, details.originUrl || details.documentUrl || "", "", "", details.tabId, "");
     }
   },
   { urls: ["http://*/*", "https://*/*"] },
@@ -351,17 +363,31 @@ browser.webRequest.onHeadersReceived.addListener(
 
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return;
-  if (msg.type === "get_config") {
-    return Promise.resolve(config);
+  if (msg.type === "get_config") return Promise.resolve(config);
+
+  const tid = (sender && sender.tab && typeof sender.tab.id === "number") ? sender.tab.id : -1;
+  if (msg.type === "page_meta") {
+    const prev = tabMeta.get(tid) || { url: "", title: "", thumb: "" };
+    if (msg.page) prev.url = msg.page;
+    if (msg.title) prev.title = msg.title;
+    if (msg.thumb) prev.thumb = msg.thumb;
+    tabMeta.set(tid, prev);
+    // Notify Kotlin so existing grabbed items on this page get enriched with thumbnail too!
+    if (msg.thumb && msg.page) {
+      safePost({ type: "page_thumb", page: msg.page, title: msg.title || "", thumb: msg.thumb });
+    }
+    return;
   }
   if (msg.type === "dom_media") {
     reportMedia(
       msg.url,
       msg.mime || "",
       msg.size || -1,
-      (sender && sender.url) || msg.page || "",
+      msg.page || (sender && sender.tab && sender.tab.url) || "",
       msg.title || "",
-      msg.label || ""
+      msg.label || "",
+      tid,
+      msg.thumb || ""
     );
   }
 });

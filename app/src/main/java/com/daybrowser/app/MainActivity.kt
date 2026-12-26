@@ -19,6 +19,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -110,6 +111,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
@@ -131,6 +134,8 @@ import com.daybrowser.app.data.SearchEngine
 import com.daybrowser.app.engine.DayGeckoEngine
 import com.daybrowser.app.engine.DownloadEngine
 import com.daybrowser.app.engine.DownloadStatus
+import com.daybrowser.app.engine.HlsProbe
+import com.daybrowser.app.engine.ThumbnailLoader
 import com.daybrowser.app.engine.UpdateCheckResult
 import com.daybrowser.app.engine.UpdateChecker
 import com.daybrowser.app.ui.DayPalette
@@ -610,14 +615,26 @@ private fun DayBrowserRoot(
                     }
                 }
 
-                // Media Grabber button with live count badge
+                // Media Grabber button — shows STRICTLY the active tab's count badge!
+                val activePageUrl = activeTab?.url.orEmpty()
+                val activeHost = hostLabel(activePageUrl)
+                val tabMediaCount = if (activePageUrl.isBlank() || activePageUrl == HOME_URL) {
+                    0
+                } else {
+                    mediaList.count { m ->
+                        m.pageUrl == activePageUrl || (m.pageUrl.isNotBlank() && hostLabel(m.pageUrl) == activeHost && activePageUrl.contains(m.pageUrl.substringBefore('?').substringAfterLast('/')))
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
-                        .background(if (mediaList.isNotEmpty()) palette.gold else palette.surface)
-                        .border(1.dp, if (mediaList.isNotEmpty()) palette.gold else palette.border, RoundedCornerShape(12.dp))
+                        .background(if (tabMediaCount > 0) palette.gold else palette.surface)
+                        .border(1.dp, if (tabMediaCount > 0) palette.gold else palette.border, RoundedCornerShape(12.dp))
                         .clickable {
-                            DayGeckoEngine.rescanActivePage()
+                            if (activePageUrl.startsWith("http")) {
+                                DayGeckoEngine.rescanActivePage(activePageUrl)
+                            }
+                            mediaFilterTab = 0
                             showMedia = true
                         }
                         .padding(horizontal = 8.dp, vertical = 8.dp)
@@ -626,12 +643,12 @@ private fun DayBrowserRoot(
                         Icon(
                             Icons.Rounded.VideoLibrary,
                             "Media Grabber",
-                            tint = if (mediaList.isNotEmpty()) palette.onGold else palette.muted,
+                            tint = if (tabMediaCount > 0) palette.onGold else palette.muted,
                             modifier = Modifier.size(18.dp)
                         )
-                        if (mediaList.isNotEmpty()) {
+                        if (tabMediaCount > 0) {
                             Text(
-                                "${mediaList.size}",
+                                if (tabMediaCount > 99) "99+" else "$tabMediaCount",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.onGold
@@ -836,14 +853,19 @@ private fun DayBrowserRoot(
         }
     }
 
-    // === MEDIA GRABBER SHEET ===
+    // === MEDIA GRABBER SHEET (Strict per-tab isolation + thumbnails + HLS qualities + duration!) ===
     if (showMedia) {
-        val curHost = hostLabel(activeTab?.url.orEmpty())
-        val pageMatches = if (curHost.isBlank()) mediaList else mediaList.filter {
-            val mp = hostLabel(it.pageUrl)
-            mp == curHost || it.pageUrl.isBlank()
+        val curPageUrl = activeTab?.url.orEmpty()
+        val curHost = hostLabel(curPageUrl)
+        val pageMatches = if (curPageUrl.isBlank() || curPageUrl == HOME_URL) {
+            emptyList()
+        } else {
+            mediaList.filter { m ->
+                m.pageUrl == curPageUrl ||
+                    (curHost.isNotBlank() && hostLabel(m.pageUrl) == curHost && m.pageUrl.substringBefore('?') == curPageUrl.substringBefore('?'))
+            }
         }
-        val displayedMedia = if (mediaFilterTab == 0 && pageMatches.isNotEmpty()) pageMatches else mediaList
+        val displayedMedia = if (mediaFilterTab == 0) pageMatches else mediaList
 
         ModalBottomSheet(onDismissRequest = { showMedia = false }, containerColor = palette.surface) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 26.dp)) {
@@ -854,44 +876,53 @@ private fun DayBrowserRoot(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = {
-                            DayGeckoEngine.rescanActivePage()
-                            Toast.makeText(context, "Scanning page for media…", Toast.LENGTH_SHORT).show()
+                            if (curPageUrl.startsWith("http")) {
+                                DayGeckoEngine.rescanActivePage(curPageUrl)
+                                Toast.makeText(context, "Re-scanning page & scripts…", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Open a webpage first", Toast.LENGTH_SHORT).show()
+                            }
                         }) {
                             Text("Rescan", color = palette.gold, fontWeight = FontWeight.Bold)
                         }
-                        if (mediaList.isNotEmpty()) {
-                            TextButton(onClick = { DayGeckoEngine.clearGrabbedMedia() }) {
+                        if (displayedMedia.isNotEmpty()) {
+                            TextButton(onClick = {
+                                if (mediaFilterTab == 0) DayGeckoEngine.clearForPage(curPageUrl)
+                                else DayGeckoEngine.clearGrabbedMedia()
+                            }) {
                                 Text("Clear", color = palette.muted)
                             }
                         }
                     }
                 }
-                if (mediaList.isNotEmpty()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-                        listOf("This Page (${pageMatches.size})", "All (${mediaList.size})").forEachIndexed { idx, label ->
-                            val sel = mediaFilterTab == idx
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = if (sel) palette.goldSoft else palette.surfaceElevated,
-                                border = BorderStroke(1.dp, if (sel) palette.gold else palette.border),
-                                modifier = Modifier.clip(RoundedCornerShape(50)).clickable { mediaFilterTab = idx }
-                            ) {
-                                Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) palette.gold else palette.muted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
-                            }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                    listOf("This Tab (${pageMatches.size})", "All Tabs (${mediaList.size})").forEachIndexed { idx, label ->
+                        val sel = mediaFilterTab == idx
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (sel) palette.goldSoft else palette.surfaceElevated,
+                            border = BorderStroke(1.dp, if (sel) palette.gold else palette.border),
+                            modifier = Modifier.clip(RoundedCornerShape(50)).clickable { mediaFilterTab = idx }
+                        ) {
+                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) palette.gold else palette.muted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
                         }
                     }
                 }
                 Spacer(Modifier.height(4.dp))
                 if (displayedMedia.isEmpty()) {
                     Text(
-                        "Day Browser filters out tiny segments & thumbnails and ranks HLS Master playlists + highest resolution (4K/1080p/720p) first.\n\nIf a site loads videos dynamically, tap Rescan or play for 1 second. (DRM-protected streams cannot be grabbed.)",
+                        if (mediaFilterTab == 0) {
+                            "No videos detected on this tab yet.\n\nDay Browser scans HTML, meta tags, scripts, fetch/XHR & HLS master playlists automatically (without mixing other tabs!). Tap Rescan or play for 1 second. (DRM streams cannot be grabbed.)"
+                        } else {
+                            "No videos grabbed in any tab yet."
+                        },
                         fontSize = 13.sp,
                         color = palette.muted,
                         modifier = Modifier.padding(vertical = 20.dp)
                     )
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxHeight(0.55f)) {
-                        items(displayedMedia, key = { it.url }) { m ->
+                        items(displayedMedia, key = { "${it.pageUrl}|${it.url}" }) { m ->
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
@@ -899,11 +930,18 @@ private fun DayBrowserRoot(
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(palette.surfaceElevated)
                                     .border(1.dp, palette.border, RoundedCornerShape(14.dp))
-                                    .padding(12.dp)
+                                    .padding(10.dp)
                             ) {
+                                MediaThumbnail(
+                                    url = m.thumbnailUrl,
+                                    referer = m.referer.ifBlank { m.pageUrl },
+                                    isAudio = m.isAudio,
+                                    palette = palette
+                                )
+                                Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(m.displayName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    val tag = m.qualityLabel.ifBlank {
+                                    val qTag = m.qualityLabel.ifBlank {
                                         when {
                                             m.isHls -> "HLS Master"
                                             m.isDash -> "DASH"
@@ -911,8 +949,11 @@ private fun DayBrowserRoot(
                                             else -> "Video"
                                         }
                                     }
+                                    val durTag = HlsProbe.formatDuration(m.durationSec)
+                                    val sizeTag = if (m.sizeBytes > 0) DownloadEngine.formatBytes(m.sizeBytes) else ""
+                                    val metaLine = listOf(qTag, durTag, sizeTag, hostLabel(m.url)).filter { it.isNotBlank() }.joinToString(" · ")
                                     Text(
-                                        "$tag · ${DownloadEngine.formatBytes(m.sizeBytes)} · ${hostLabel(m.url)}",
+                                        metaLine,
                                         fontSize = 11.sp,
                                         color = if (m.isPreview) palette.muted else palette.gold,
                                         maxLines = 1,
@@ -939,7 +980,8 @@ private fun DayBrowserRoot(
                                                 mimeType = m.mime,
                                                 settings = settings,
                                                 origin = m.origin,
-                                                cookie = m.cookie
+                                                cookie = m.cookie,
+                                                thumbnailUrl = m.thumbnailUrl
                                             )
                                             showMedia = false
                                             showDownloads = true
@@ -996,6 +1038,15 @@ private fun DayBrowserRoot(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
+                                    MediaThumbnail(
+                                        url = d.thumbnailUrl,
+                                        referer = d.referer,
+                                        isAudio = d.mimeType.startsWith("audio/"),
+                                        palette = palette,
+                                        widthDp = 52,
+                                        heightDp = 38
+                                    )
+                                    Spacer(Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(d.fileName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         val statusLabel = when (d.status) {
@@ -1602,6 +1653,48 @@ private fun DayHomeScreen(
             color = palette.muted
         )
         Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+private fun MediaThumbnail(
+    url: String,
+    referer: String,
+    isAudio: Boolean,
+    palette: DayPalette,
+    widthDp: Int = 64,
+    heightDp: Int = 44
+) {
+    var bmp by remember(url) { mutableStateOf(ThumbnailLoader.peek(url)) }
+    LaunchedEffect(url) {
+        if (url.isNotBlank() && bmp == null) {
+            bmp = ThumbnailLoader.load(url, referer)
+        }
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(width = widthDp.dp, height = heightDp.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.goldSoft)
+            .border(0.5.dp, palette.border, RoundedCornerShape(10.dp))
+    ) {
+        val loaded = bmp
+        if (loaded != null) {
+            Image(
+                bitmap = loaded.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                if (isAudio) Icons.Rounded.Download else Icons.Rounded.VideoLibrary,
+                contentDescription = null,
+                tint = palette.gold,
+                modifier = Modifier.size(20.dp)
+            )
+        }
     }
 }
 

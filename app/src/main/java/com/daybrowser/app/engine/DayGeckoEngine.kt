@@ -7,9 +7,13 @@ import android.os.Looper
 import com.daybrowser.app.data.BrowserSettings
 import com.daybrowser.app.data.GrabbedMedia
 import com.daybrowser.app.data.ProxyType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.ContentBlocking
@@ -51,6 +55,8 @@ object DayGeckoEngine {
     private const val NATIVE_APP = "day_shield"
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val probedHlsUrls = mutableSetOf<String>()
     private var runtime: GeckoRuntime? = null
     private var shieldPort: WebExtension.Port? = null
     private var currentSettings: BrowserSettings = BrowserSettings()
@@ -234,6 +240,23 @@ object DayGeckoEngine {
                 _blockedSessionCount.update { it + 1L }
                 mainHandler.post { onTotalBlockedInc?.invoke() }
             }
+            "page_thumb" -> {
+                val pg = json.optString("page")
+                val th = json.optString("thumb")
+                val ti = json.optString("title")
+                if (pg.isNotBlank() && th.isNotBlank()) {
+                    _mediaList.update { old ->
+                        old.map { m ->
+                            if (m.pageUrl == pg) {
+                                m.copy(
+                                    thumbnailUrl = m.thumbnailUrl.ifBlank { th },
+                                    title = m.title.ifBlank { ti }
+                                )
+                            } else m
+                        }
+                    }
+                }
+            }
             "media" -> {
                 val url = json.optString("url")
                 if (url.isNotBlank()) {
@@ -246,34 +269,58 @@ object DayGeckoEngine {
                         qualityLabel = json.optString("label"),
                         referer = json.optString("referer"),
                         origin = json.optString("origin"),
-                        cookie = json.optString("cookie")
+                        cookie = json.optString("cookie"),
+                        thumbnailUrl = json.optString("thumb"),
+                        tabId = json.optInt("tabId", -1)
                     )
-                    _mediaList.update { old ->
-                        val idx = old.indexOfFirst { it.url == entry.url }
-                        val updated = if (idx >= 0) {
-                            val prev = old[idx]
-                            val merged = prev.copy(
-                                mime = entry.mime.ifBlank { prev.mime },
-                                sizeBytes = if (entry.sizeBytes > prev.sizeBytes) entry.sizeBytes else prev.sizeBytes,
-                                title = entry.title.ifBlank { prev.title },
-                                qualityLabel = entry.qualityLabel.ifBlank { prev.qualityLabel },
-                                referer = entry.referer.ifBlank { prev.referer },
-                                origin = entry.origin.ifBlank { prev.origin },
-                                cookie = entry.cookie.ifBlank { prev.cookie }
-                            )
-                            old.toMutableList().apply { set(idx, merged) }
-                        } else {
-                            listOf(entry) + old
+                    mergeMediaEntries(listOf(entry))
+                    // Auto-expand HLS master playlists into real qualities (1080p/720p/480p) + runtime duration!
+                    if (entry.isHls && probedHlsUrls.add(entry.url)) {
+                        probeScope.launch {
+                            val info = HlsProbe.inspect(entry) ?: return@launch
+                            val enriched = if (info.variants.isNotEmpty()) {
+                                info.variants
+                            } else if (info.durationSec > 0L) {
+                                listOf(entry.copy(durationSec = info.durationSec))
+                            } else emptyList()
+                            if (enriched.isNotEmpty()) {
+                                mergeMediaEntries(enriched)
+                            }
                         }
-                        // Always rank master HLS playlists & highest resolution streams first!
-                        updated.sortedWith(
-                            compareByDescending<GrabbedMedia> { it.rankScore }
-                                .thenByDescending { it.sizeBytes }
-                                .thenByDescending { it.detectedAt }
-                        ).take(80)
                     }
                 }
             }
+        }
+    }
+
+    private fun mergeMediaEntries(entries: List<GrabbedMedia>) {
+        if (entries.isEmpty()) return
+        _mediaList.update { old ->
+            val map = old.associateBy { "${it.pageUrl}|${it.url}" }.toMutableMap()
+            for (entry in entries) {
+                val key = "${entry.pageUrl}|${entry.url}"
+                val prev = map[key]
+                map[key] = if (prev != null) {
+                    prev.copy(
+                        mime = entry.mime.ifBlank { prev.mime },
+                        sizeBytes = if (entry.sizeBytes > prev.sizeBytes) entry.sizeBytes else prev.sizeBytes,
+                        title = entry.title.ifBlank { prev.title },
+                        qualityLabel = entry.qualityLabel.ifBlank { prev.qualityLabel },
+                        referer = entry.referer.ifBlank { prev.referer },
+                        origin = entry.origin.ifBlank { prev.origin },
+                        cookie = entry.cookie.ifBlank { prev.cookie },
+                        thumbnailUrl = entry.thumbnailUrl.ifBlank { prev.thumbnailUrl },
+                        durationSec = if (entry.durationSec > 0L) entry.durationSec else prev.durationSec,
+                        bandwidthBps = if (entry.bandwidthBps > 0L) entry.bandwidthBps else prev.bandwidthBps
+                    )
+                } else entry
+            }
+            map.values.sortedWith(
+                compareByDescending<GrabbedMedia> { it.rankScore }
+                    .thenByDescending { it.bandwidthBps }
+                    .thenByDescending { it.sizeBytes }
+                    .thenByDescending { it.detectedAt }
+            ).take(120)
         }
     }
 
@@ -315,10 +362,16 @@ object DayGeckoEngine {
             )
     }
 
-    fun rescanActivePage() {
+    fun rescanActivePage(pageUrl: String = "") {
+        probedHlsUrls.clear()
         runCatching {
-            shieldPort?.postMessage(JSONObject().put("type", "rescan"))
+            shieldPort?.postMessage(JSONObject().put("type", "rescan").put("pageUrl", pageUrl))
         }
+    }
+
+    fun clearForPage(pageUrl: String) {
+        if (pageUrl.isBlank()) return
+        _mediaList.update { old -> old.filterNot { it.pageUrl == pageUrl } }
     }
 
     private fun pushShieldConfig() {
@@ -335,6 +388,7 @@ object DayGeckoEngine {
 
     fun clearGrabbedMedia() {
         _mediaList.value = emptyList()
+        probedHlsUrls.clear()
         runCatching {
             shieldPort?.postMessage(JSONObject().put("type", "clear_media"))
         }

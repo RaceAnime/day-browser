@@ -60,6 +60,7 @@ data class DownloadTask(
     val error: String = "",
     val isHls: Boolean = false,
     val hlsBytes: Long = 0L,
+    val thumbnailUrl: String = "",
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val progress: Float
@@ -89,7 +90,8 @@ object DownloadEngine {
         mimeType: String = "application/octet-stream",
         settings: BrowserSettings,
         origin: String = "",
-        cookie: String = ""
+        cookie: String = "",
+        thumbnailUrl: String = ""
     ): String {
         val cleanName = sanitizeName(suggestedName.ifBlank { guessFileName(url, null) })
         val isHls = url.contains(".m3u8", ignoreCase = true) || mimeType.contains("mpegurl", ignoreCase = true)
@@ -101,7 +103,8 @@ object DownloadEngine {
             cookie = cookie,
             mimeType = mimeType.ifBlank { "application/octet-stream" },
             threads = settings.downloadThreads.coerceIn(1, 16),
-            isHls = isHls
+            isHls = isHls,
+            thumbnailUrl = thumbnailUrl
         )
         _tasks.update { listOf(task) + it }
         startTask(context.applicationContext, task.id, settings)

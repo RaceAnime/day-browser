@@ -61,6 +61,10 @@ data class GrabbedMedia(
     val referer: String = "",
     val origin: String = "",
     val cookie: String = "",
+    val thumbnailUrl: String = "",
+    val durationSec: Long = -1L,
+    val bandwidthBps: Long = 0L,
+    val tabId: Int = -1,
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     val isHls: Boolean get() = url.contains(".m3u8", ignoreCase = true) || mime.contains("mpegurl", ignoreCase = true)
