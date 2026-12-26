@@ -171,7 +171,7 @@ object DayGeckoEngine {
                 shieldPort = port
                 pushShieldConfig()
                 port.setDelegate(object : WebExtension.PortDelegate {
-                    override fun onMessage(message: Any, port: WebExtension.Port) {
+                    override fun onPortMessage(message: Any, port: WebExtension.Port) {
                         val json = when (message) {
                             is JSONObject -> message
                             is Map<*, *> -> runCatching { JSONObject(message) }.getOrNull()
