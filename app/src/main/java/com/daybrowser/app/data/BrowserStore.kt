@@ -57,6 +57,7 @@ data class GrabbedMedia(
     val sizeBytes: Long,
     val pageUrl: String,
     val title: String,
+    val qualityLabel: String = "",
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     val isHls: Boolean get() = url.contains(".m3u8", ignoreCase = true) || mime.contains("mpegurl", ignoreCase = true)
@@ -65,10 +66,14 @@ data class GrabbedMedia(
     val displayName: String
         get() {
             val fromPath = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
-            if (fromPath.isNotBlank() && fromPath.contains('.') && fromPath.length <= 64) return fromPath
-            val safeTitle = title.replace(Regex("[^A-Za-z0-9._ -]"), "").trim().take(40)
+            if (fromPath.isNotBlank() && fromPath.contains('.') && !fromPath.equals("videoplayback", true) && fromPath.length <= 64) {
+                return fromPath
+            }
+            val safeTitle = title.replace(Regex("[^A-Za-z0-9._ -]"), "").trim().take(42)
             val ext = when {
                 isHls -> "ts"
+                mime.contains("webm", ignoreCase = true) -> "webm"
+                isAudio && mime.contains("mp4", ignoreCase = true) -> "m4a"
                 isAudio -> "mp3"
                 else -> "mp4"
             }

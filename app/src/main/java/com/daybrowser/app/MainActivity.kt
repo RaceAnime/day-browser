@@ -615,7 +615,10 @@ private fun DayBrowserRoot(
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (mediaList.isNotEmpty()) palette.gold else palette.surface)
                         .border(1.dp, if (mediaList.isNotEmpty()) palette.gold else palette.border, RoundedCornerShape(12.dp))
-                        .clickable { showMedia = true }
+                        .clickable {
+                            DayGeckoEngine.rescanActivePage()
+                            showMedia = true
+                        }
                         .padding(horizontal = 8.dp, vertical = 8.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -841,16 +844,24 @@ private fun DayBrowserRoot(
                         Icon(Icons.Rounded.VideoLibrary, null, tint = palette.gold)
                         Text("Media Grabber (${mediaList.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = palette.ink)
                     }
-                    if (mediaList.isNotEmpty()) {
-                        TextButton(onClick = { DayGeckoEngine.clearGrabbedMedia() }) {
-                            Text("Clear", color = palette.muted)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = {
+                            DayGeckoEngine.rescanActivePage()
+                            Toast.makeText(context, "Scanning page for media…", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Text("Rescan", color = palette.gold, fontWeight = FontWeight.Bold)
+                        }
+                        if (mediaList.isNotEmpty()) {
+                            TextButton(onClick = { DayGeckoEngine.clearGrabbedMedia() }) {
+                                Text("Clear", color = palette.muted)
+                            }
                         }
                     }
                 }
                 Spacer(Modifier.height(6.dp))
                 if (mediaList.isEmpty()) {
                     Text(
-                        "Play a video or audio stream on any page — Day Browser automatically catches .mp4, .webm, .mp3, .m3u8 (HLS), and .mpd streams right here.",
+                        "Day Browser scans HTML, meta tags, scripts, and network streams automatically — even before playing.\n\nIf a site loads videos dynamically, tap Rescan or start playback for 1 second. (DRM-protected streams are skipped.)",
                         fontSize = 13.sp,
                         color = palette.muted,
                         modifier = Modifier.padding(vertical = 20.dp)
@@ -869,16 +880,18 @@ private fun DayBrowserRoot(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(m.displayName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    val tag = when {
-                                        m.isHls -> "HLS Stream"
-                                        m.isDash -> "DASH"
-                                        m.isAudio -> "Audio"
-                                        else -> "Video"
+                                    val tag = m.qualityLabel.ifBlank {
+                                        when {
+                                            m.isHls -> "HLS Stream"
+                                            m.isDash -> "DASH"
+                                            m.isAudio -> "Audio"
+                                            else -> "Video"
+                                        }
                                     }
                                     Text(
                                         "$tag · ${DownloadEngine.formatBytes(m.sizeBytes)} · ${hostLabel(m.url)}",
                                         fontSize = 11.sp,
-                                        color = palette.muted,
+                                        color = palette.gold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )

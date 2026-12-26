@@ -222,6 +222,49 @@ object DayGeckoEngine {
         return GeckoSession(ss).apply { open(rt) }
     }
 
+    private fun handleShieldMessage(message: Any) {
+        val json = when (message) {
+            is JSONObject -> message
+            is Map<*, *> -> runCatching { JSONObject(message) }.getOrNull()
+            else -> null
+        } ?: return
+
+        when (json.optString("type")) {
+            "blocked" -> {
+                _blockedSessionCount.update { it + 1L }
+                mainHandler.post { onTotalBlockedInc?.invoke() }
+            }
+            "media" -> {
+                val url = json.optString("url")
+                if (url.isNotBlank()) {
+                    val entry = GrabbedMedia(
+                        url = url,
+                        mime = json.optString("mime"),
+                        sizeBytes = json.optLong("size", -1L),
+                        pageUrl = json.optString("page"),
+                        title = json.optString("title"),
+                        qualityLabel = json.optString("label")
+                    )
+                    _mediaList.update { old ->
+                        val idx = old.indexOfFirst { it.url == entry.url }
+                        if (idx >= 0) {
+                            val prev = old[idx]
+                            val merged = prev.copy(
+                                mime = entry.mime.ifBlank { prev.mime },
+                                sizeBytes = if (entry.sizeBytes > prev.sizeBytes) entry.sizeBytes else prev.sizeBytes,
+                                title = entry.title.ifBlank { prev.title },
+                                qualityLabel = entry.qualityLabel.ifBlank { prev.qualityLabel }
+                            )
+                            old.toMutableList().apply { set(idx, merged) }
+                        } else {
+                            (listOf(entry) + old).take(150)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun installDayShield(rt: GeckoRuntime) {
         val messageDelegate = object : WebExtension.MessageDelegate {
             override fun onConnect(port: WebExtension.Port) {
@@ -229,40 +272,22 @@ object DayGeckoEngine {
                 pushShieldConfig()
                 port.setDelegate(object : WebExtension.PortDelegate {
                     override fun onPortMessage(message: Any, port: WebExtension.Port) {
-                        val json = when (message) {
-                            is JSONObject -> message
-                            is Map<*, *> -> runCatching { JSONObject(message) }.getOrNull()
-                            else -> null
-                        } ?: return
-
-                        when (json.optString("type")) {
-                            "blocked" -> {
-                                _blockedSessionCount.update { it + 1L }
-                                mainHandler.post { onTotalBlockedInc?.invoke() }
-                            }
-                            "media" -> {
-                                val url = json.optString("url")
-                                if (url.isNotBlank()) {
-                                    val entry = GrabbedMedia(
-                                        url = url,
-                                        mime = json.optString("mime"),
-                                        sizeBytes = json.optLong("size", -1L),
-                                        pageUrl = json.optString("page"),
-                                        title = json.optString("title")
-                                    )
-                                    _mediaList.update { old ->
-                                        if (old.any { it.url == entry.url }) old
-                                        else (listOf(entry) + old).take(120)
-                                    }
-                                }
-                            }
-                        }
+                        handleShieldMessage(message)
                     }
 
                     override fun onDisconnect(port: WebExtension.Port) {
                         if (shieldPort === port) shieldPort = null
                     }
                 })
+            }
+
+            override fun onMessage(
+                nativeApp: String,
+                message: Any,
+                sender: WebExtension.MessageSender
+            ): GeckoResult<Any>? {
+                handleShieldMessage(message)
+                return null
             }
         }
 
@@ -276,6 +301,12 @@ object DayGeckoEngine {
                 },
                 { /* Ignore silently on first boot */ }
             )
+    }
+
+    fun rescanActivePage() {
+        runCatching {
+            shieldPort?.postMessage(JSONObject().put("type", "rescan"))
+        }
     }
 
     private fun pushShieldConfig() {
