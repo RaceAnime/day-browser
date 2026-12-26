@@ -243,22 +243,34 @@ object DayGeckoEngine {
                         sizeBytes = json.optLong("size", -1L),
                         pageUrl = json.optString("page"),
                         title = json.optString("title"),
-                        qualityLabel = json.optString("label")
+                        qualityLabel = json.optString("label"),
+                        referer = json.optString("referer"),
+                        origin = json.optString("origin"),
+                        cookie = json.optString("cookie")
                     )
                     _mediaList.update { old ->
                         val idx = old.indexOfFirst { it.url == entry.url }
-                        if (idx >= 0) {
+                        val updated = if (idx >= 0) {
                             val prev = old[idx]
                             val merged = prev.copy(
                                 mime = entry.mime.ifBlank { prev.mime },
                                 sizeBytes = if (entry.sizeBytes > prev.sizeBytes) entry.sizeBytes else prev.sizeBytes,
                                 title = entry.title.ifBlank { prev.title },
-                                qualityLabel = entry.qualityLabel.ifBlank { prev.qualityLabel }
+                                qualityLabel = entry.qualityLabel.ifBlank { prev.qualityLabel },
+                                referer = entry.referer.ifBlank { prev.referer },
+                                origin = entry.origin.ifBlank { prev.origin },
+                                cookie = entry.cookie.ifBlank { prev.cookie }
                             )
                             old.toMutableList().apply { set(idx, merged) }
                         } else {
-                            (listOf(entry) + old).take(150)
+                            listOf(entry) + old
                         }
+                        // Always rank master HLS playlists & highest resolution streams first!
+                        updated.sortedWith(
+                            compareByDescending<GrabbedMedia> { it.rankScore }
+                                .thenByDescending { it.sizeBytes }
+                                .thenByDescending { it.detectedAt }
+                        ).take(80)
                     }
                 }
             }

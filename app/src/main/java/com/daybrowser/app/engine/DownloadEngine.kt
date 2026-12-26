@@ -35,6 +35,9 @@ import java.net.URL
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 enum class DownloadStatus {
     QUEUED, DOWNLOADING, PAUSED, COMPLETED, FAILED, CANCELLED
@@ -45,6 +48,8 @@ data class DownloadTask(
     val url: String,
     val fileName: String,
     val referer: String = "",
+    val origin: String = "",
+    val cookie: String = "",
     val mimeType: String = "application/octet-stream",
     val totalBytes: Long = -1L,
     val downloadedBytes: Long = 0L,
@@ -54,6 +59,7 @@ data class DownloadTask(
     val savedUri: Uri? = null,
     val error: String = "",
     val isHls: Boolean = false,
+    val hlsBytes: Long = 0L,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val progress: Float
@@ -81,7 +87,9 @@ object DownloadEngine {
         suggestedName: String,
         referer: String = "",
         mimeType: String = "application/octet-stream",
-        settings: BrowserSettings
+        settings: BrowserSettings,
+        origin: String = "",
+        cookie: String = ""
     ): String {
         val cleanName = sanitizeName(suggestedName.ifBlank { guessFileName(url, null) })
         val isHls = url.contains(".m3u8", ignoreCase = true) || mimeType.contains("mpegurl", ignoreCase = true)
@@ -89,6 +97,8 @@ object DownloadEngine {
             url = url,
             fileName = cleanName,
             referer = referer,
+            origin = origin,
+            cookie = cookie,
             mimeType = mimeType.ifBlank { "application/octet-stream" },
             threads = settings.downloadThreads.coerceIn(1, 16),
             isHls = isHls
@@ -157,7 +167,7 @@ object DownloadEngine {
         paused: AtomicBoolean
     ) = coroutineScope {
         val proxy = buildProxy(settings)
-        val probe = probeRemote(task.url, task.referer, proxy)
+        val probe = probeRemote(task, proxy)
         val total = probe.contentLength
         val finalName = sanitizeName(probe.fileName ?: task.fileName)
         val finalMime = probe.contentType ?: task.mimeType
@@ -202,8 +212,7 @@ object DownloadEngine {
                     if (already >= expected) return@async
 
                     downloadRangeWithRetry(
-                        url = task.url,
-                        referer = task.referer,
+                        task = task,
                         proxy = proxy,
                         target = part,
                         rangeStart = start + already,
@@ -244,14 +253,16 @@ object DownloadEngine {
             if (!probe.supportsRange && single.exists()) single.delete()
             if (already > 0L) reportProgress(already)
 
-            val conn = openConn(task.url, task.referer, proxy).apply {
-                if (already > 0L) setRequestProperty("Range", "bytes=$already-")
-            }
-            conn.connect()
+            val conn = openConnWithRedirects(task.url, task, proxy, extraHeaders = if (already > 0L) mapOf("Range" to "bytes=$already-") else emptyMap())
             val code = conn.responseCode
             if (code !in 200..299 && code != 206) {
                 conn.disconnect()
                 error("Server returned HTTP $code")
+            }
+            val ct = conn.contentType.orEmpty().lowercase()
+            if (ct.contains("text/html")) {
+                conn.disconnect()
+                error("Server returned an HTML page instead of media (expired link or blocked request)")
             }
             val append = code == 206 && already > 0L
             FileOutputStream(single, append).use { fos ->
@@ -292,17 +303,60 @@ object DownloadEngine {
         paused: AtomicBoolean
     ) = coroutineScope {
         val proxy = buildProxy(settings)
-        val mediaPlaylistUrl = resolveBestHlsPlaylist(task.url, task.referer, proxy)
-        val playlistText = fetchText(mediaPlaylistUrl, task.referer, proxy)
+        val mediaPlaylistUrl = resolveBestHlsPlaylist(task.url, task, proxy)
+        val playlistText = fetchText(mediaPlaylistUrl, task, proxy)
+        if (!playlistText.trimStart().startsWith("#EXTM3U")) {
+            error("Invalid HLS playlist (server returned HTML or expired token)")
+        }
         val base = URL(mediaPlaylistUrl)
-        val segments = playlistText.lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .map { URL(base, it).toString() }
+
+        var aesKeyBytes: ByteArray? = null
+        var mediaSeq = 0L
+        var explicitIv: ByteArray? = null
+        var initMapUrl: String? = null
+        val segments = mutableListOf<String>()
+
+        for (rawLine in playlistText.lines()) {
+            val l = rawLine.trim()
+            if (l.isEmpty()) continue
+            when {
+                l.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
+                    mediaSeq = l.substringAfter(':').trim().toLongOrNull() ?: 0L
+                }
+                l.startsWith("#EXT-X-KEY:") -> {
+                    if (l.contains("METHOD=SAMPLE-AES", true) || l.contains("urn:uuid:", true)) {
+                        error("DRM-protected HLS stream — cannot download")
+                    }
+                    if (l.contains("METHOD=AES-128", true)) {
+                        val keyUri = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1)
+                        if (!keyUri.isNullOrBlank()) {
+                            aesKeyBytes = fetchBytes(URL(base, keyUri).toString(), task, proxy)
+                        }
+                        val ivHex = Regex("""IV=0x([0-9a-fA-F]+)""").find(l)?.groupValues?.get(1)
+                        explicitIv = ivHex?.let { hexToBytes(it.padStart(32, '0')) }
+                    } else if (l.contains("METHOD=NONE", true)) {
+                        aesKeyBytes = null
+                        explicitIv = null
+                    }
+                }
+                l.startsWith("#EXT-X-MAP:") -> {
+                    val mapUri = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1)
+                    if (!mapUri.isNullOrBlank()) initMapUrl = URL(base, mapUri).toString()
+                }
+                !l.startsWith("#") -> {
+                    segments.add(URL(base, l).toString())
+                }
+            }
+        }
 
         if (segments.isEmpty()) error("No HLS video segments found in playlist")
 
         val workDir = File(context.cacheDir, "day_dl/${task.id}").apply { mkdirs() }
+        val initFile = initMapUrl?.let { File(workDir, "init.mp4") }
+        if (initMapUrl != null && initFile != null) {
+            runCatching { initFile.writeBytes(fetchBytes(initMapUrl!!, task, proxy)) }
+        }
+
         val segFiles = segments.indices.map { File(workDir, "seg_%05d.ts".format(it)) }
         val doneCount = AtomicLong(0L)
         val bytesCount = AtomicLong(0L)
@@ -310,7 +364,7 @@ object DownloadEngine {
         var lastBytes = 0L
         val sem = Semaphore(task.threads.coerceIn(2, 8))
 
-        updateTask(task.id) { it.copy(totalBytes = segments.size.toLong(), downloadedBytes = 0L) }
+        updateTask(task.id) { it.copy(totalBytes = segments.size.toLong(), downloadedBytes = 0L, hlsBytes = 0L) }
 
         val jobs = segments.mapIndexed { idx, segUrl ->
             async(Dispatchers.IO) {
@@ -321,21 +375,23 @@ object DownloadEngine {
                         var attempt = 0
                         while (true) {
                             try {
-                                val conn = openConn(segUrl, task.referer, proxy)
-                                conn.connect()
-                                if (conn.responseCode !in 200..299) error("Segment HTTP ${conn.responseCode}")
-                                conn.inputStream.use { ins ->
-                                    FileOutputStream(f).use { fos ->
-                                        val b = ins.copyTo(fos, 32 * 1024)
-                                        bytesCount.addAndGet(b)
-                                    }
-                                }
-                                conn.disconnect()
+                                val raw = fetchBytes(segUrl, task, proxy)
+                                val data = if (aesKeyBytes != null) {
+                                    val iv = explicitIv ?: seqToIv(mediaSeq + idx)
+                                    val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKeyBytes, "AES"), IvParameterSpec(iv))
+                                    cipher.doFinal(raw)
+                                } else raw
+                                f.writeBytes(data)
+                                bytesCount.addAndGet(data.size.toLong())
                                 break
                             } catch (e: Exception) {
                                 if (++attempt >= 3 || paused.get()) throw e
+                                Thread.sleep(500L * attempt)
                             }
                         }
+                    } else {
+                        bytesCount.addAndGet(f.length())
                     }
                     val d = doneCount.incrementAndGet()
                     val now = System.currentTimeMillis()
@@ -344,7 +400,12 @@ object DownloadEngine {
                         val spd = ((bNow - lastBytes) * 1000L) / (now - lastTime).coerceAtLeast(1L)
                         lastTime = now; lastBytes = bNow
                         updateTask(task.id) {
-                            it.copy(downloadedBytes = d, totalBytes = segments.size.toLong(), speedBytesPerSec = spd.coerceAtLeast(0L))
+                            it.copy(
+                                downloadedBytes = d,
+                                totalBytes = segments.size.toLong(),
+                                hlsBytes = bNow,
+                                speedBytesPerSec = spd.coerceAtLeast(0L)
+                            )
                         }
                     }
                 }
@@ -353,9 +414,22 @@ object DownloadEngine {
         jobs.awaitAll()
         if (paused.get()) return@coroutineScope
 
-        val outName = sanitizeName(task.fileName.substringBeforeLast('.') + ".ts")
-        val saved = saveToDownloads(context, outName, "video/mp2t") { out ->
+        val ext = if (initFile != null && initFile.exists()) ".mp4" else ".ts"
+        val outMime = if (ext == ".mp4") "video/mp4" else "video/mp2t"
+        val outName = sanitizeName(task.fileName.substringBeforeLast('.') + ext)
+        val totalWritten = bytesCount.get() + (initFile?.takeIf { it.exists() }?.length() ?: 0L)
+        if (totalWritten < 1024L) {
+            workDir.deleteRecursively()
+            error("Downloaded HLS stream was empty ($totalWritten B) — link may require login or expired")
+        }
+        val saved = saveToDownloads(context, outName, outMime) { out ->
             val buf = ByteArray(64 * 1024)
+            if (initFile != null && initFile.exists()) {
+                FileInputStream(initFile).use { ins ->
+                    var n: Int
+                    while (ins.read(buf).also { n = it } != -1) out.write(buf, 0, n)
+                }
+            }
             segFiles.forEach { sf ->
                 if (sf.exists()) {
                     FileInputStream(sf).use { ins ->
@@ -369,17 +443,19 @@ object DownloadEngine {
         updateTask(task.id) {
             it.copy(
                 fileName = outName,
+                mimeType = outMime,
                 status = DownloadStatus.COMPLETED,
                 downloadedBytes = segments.size.toLong(),
                 totalBytes = segments.size.toLong(),
+                hlsBytes = totalWritten,
                 speedBytesPerSec = 0L,
                 savedUri = saved
             )
         }
     }
 
-    private fun resolveBestHlsPlaylist(url: String, referer: String, proxy: Proxy?): String {
-        val text = fetchText(url, referer, proxy)
+    private fun resolveBestHlsPlaylist(url: String, task: DownloadTask, proxy: Proxy?): String {
+        val text = fetchText(url, task, proxy)
         if (!text.contains("#EXT-X-STREAM-INF")) return url
         val base = URL(url)
         var bestBw = -1L
@@ -400,8 +476,7 @@ object DownloadEngine {
     }
 
     private fun downloadRangeWithRetry(
-        url: String,
-        referer: String,
+        task: DownloadTask,
         proxy: Proxy?,
         target: File,
         rangeStart: Long,
@@ -414,10 +489,7 @@ object DownloadEngine {
         var attempt = 0
         while (cur <= rangeEnd && !paused.get()) {
             try {
-                val conn = openConn(url, referer, proxy).apply {
-                    setRequestProperty("Range", "bytes=$cur-$rangeEnd")
-                }
-                conn.connect()
+                val conn = openConnWithRedirects(task.url, task, proxy, mapOf("Range" to "bytes=$cur-$rangeEnd"))
                 val code = conn.responseCode
                 if (code != 206 && code != 200) {
                     conn.disconnect()
@@ -454,23 +526,18 @@ object DownloadEngine {
         val fileName: String?
     )
 
-    private fun probeRemote(url: String, referer: String, proxy: Proxy?): ProbeResult {
+    private fun probeRemote(task: DownloadTask, proxy: Proxy?): ProbeResult {
         return try {
-            val conn = openConn(url, referer, proxy).apply { requestMethod = "HEAD" }
-            conn.connect()
+            val conn = openConnWithRedirects(task.url, task, proxy, method = "HEAD")
             val len = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
             val accept = conn.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
             val disp = conn.getHeaderField("Content-Disposition")
             val ctype = conn.contentType?.substringBefore(';')?.trim()
             conn.disconnect()
             if (len > 0 && accept) {
-                ProbeResult(len, true, ctype, guessFileName(url, disp))
+                ProbeResult(len, true, ctype, guessFileName(task.url, disp))
             } else {
-                // Fallback Range: bytes=0-0 probe for servers that ignore HEAD
-                val c2 = openConn(url, referer, proxy).apply {
-                    setRequestProperty("Range", "bytes=0-0")
-                }
-                c2.connect()
+                val c2 = openConnWithRedirects(task.url, task, proxy, mapOf("Range" to "bytes=0-0"))
                 val cr = c2.getHeaderField("Content-Range")
                 val totalFromRange = cr?.substringAfter('/')?.trim()?.toLongOrNull() ?: -1L
                 val is206 = c2.responseCode == 206
@@ -481,31 +548,84 @@ object DownloadEngine {
                     if (totalFromRange > 0) totalFromRange else len,
                     is206 && totalFromRange > 0,
                     ct2,
-                    guessFileName(url, d2)
+                    guessFileName(task.url, d2)
                 )
             }
         } catch (_: Exception) {
-            ProbeResult(-1L, false, null, guessFileName(url, null))
+            ProbeResult(-1L, false, null, guessFileName(task.url, null))
         }
     }
 
-    private fun openConn(url: String, referer: String, proxy: Proxy?): HttpURLConnection {
-        val raw = URL(url)
-        val conn = (if (proxy != null) raw.openConnection(proxy) else raw.openConnection()) as HttpURLConnection
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 20_000
-        conn.instanceFollowRedirects = true
-        conn.setRequestProperty("User-Agent", UA)
-        if (referer.isNotBlank()) conn.setRequestProperty("Referer", referer)
-        return conn
+    private fun openConnWithRedirects(
+        startUrl: String,
+        task: DownloadTask,
+        proxy: Proxy?,
+        extraHeaders: Map<String, String> = emptyMap(),
+        method: String = "GET"
+    ): HttpURLConnection {
+        var cur = startUrl
+        var hops = 0
+        while (hops < 8) {
+            val raw = URL(cur)
+            val conn = (if (proxy != null) raw.openConnection(proxy) else raw.openConnection()) as HttpURLConnection
+            conn.requestMethod = method
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 25_000
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", UA)
+            if (task.referer.isNotBlank()) conn.setRequestProperty("Referer", task.referer)
+            if (task.origin.isNotBlank()) conn.setRequestProperty("Origin", task.origin)
+            if (task.cookie.isNotBlank()) conn.setRequestProperty("Cookie", task.cookie)
+            extraHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            conn.connect()
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) error("Redirect without Location header")
+                cur = URL(raw, loc).toString()
+                hops++
+                continue
+            }
+            return conn
+        }
+        error("Too many HTTP redirects")
     }
 
-    private fun fetchText(url: String, referer: String, proxy: Proxy?): String {
-        val conn = openConn(url, referer, proxy)
-        conn.connect()
+    private fun fetchText(url: String, task: DownloadTask, proxy: Proxy?): String {
+        val conn = openConnWithRedirects(url, task, proxy)
         val txt = conn.inputStream.bufferedReader().use { it.readText() }
         conn.disconnect()
         return txt
+    }
+
+    private fun fetchBytes(url: String, task: DownloadTask, proxy: Proxy?): ByteArray {
+        val conn = openConnWithRedirects(url, task, proxy)
+        if (conn.responseCode !in 200..299) {
+            conn.disconnect()
+            error("Segment HTTP ${conn.responseCode}")
+        }
+        val bytes = conn.inputStream.use { it.readBytes() }
+        conn.disconnect()
+        return bytes
+    }
+
+    private fun seqToIv(seq: Long): ByteArray {
+        val iv = ByteArray(16)
+        var v = seq
+        for (i in 15 downTo 8) {
+            iv[i] = (v and 0xff).toByte()
+            v = v ushr 8
+        }
+        return iv
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
     }
 
     private fun buildProxy(settings: BrowserSettings): Proxy? {

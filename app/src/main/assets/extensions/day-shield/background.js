@@ -1,4 +1,4 @@
-// Day Shield & Deep Media Grabber — 100% original WebExtension for Day Browser
+// Day Shield & Deep Media Grabber v1.2.0 — 100% original WebExtension for Day Browser
 // Made with love by Great Love Sovereign
 
 let port = null;
@@ -29,7 +29,6 @@ let config = {
   cookieBlockerEnabled: true
 };
 
-// Curated high-signal ad, tracker, telemetry, popup & crypto-miner host list
 const BLOCKED_HOSTS = [
   "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com",
   "googletagmanager.com", "googletagservices.com", "adservice.google.com", "pagead2.googlesyndication.com",
@@ -51,9 +50,12 @@ const BLOCKED_HOSTS = [
 ];
 
 const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|mov|avi|flv|mp3|m4a|aac|ogg|oga|wav|flac|m3u8|mpd)(\?|#|$)/i;
+const PLAYLIST_RE = /\.(m3u8|mpd)(\?|#|$)/i;
+const JUNK_EXT_RE = /\.(ts|m4s|m4f|cmfv|cmfa|key|vtt|srt|ass|ssa|png|jpg|jpeg|webp|gif|svg|ico|css|js|woff2?|ttf|json)(\?|#|$)/i;
+const SEGMENT_PATH_RE = /\/(seg|segment|chunk|frag|fragment|media-\d+|video\d+\.ts|audio\d+\.ts)[-_]?\d*/i;
 const AD_PATH_RE = /(\/ads\/|\/adserver|\/pagead|\/popunder|\/doubleclick|\/track\?|\/pixel\?)/i;
 
-// Known itag -> friendly quality labels for direct videoplayback streams
+// Full modern resolution/codec map for direct videoplayback streams
 const ITAG_LABELS = {
   "18": "360p MP4",
   "22": "720p MP4",
@@ -66,6 +68,7 @@ const ITAG_LABELS = {
   "139": "48k Audio M4A",
   "140": "128k Audio M4A",
   "141": "256k Audio M4A",
+  "160": "144p Video",
   "242": "240p WebM",
   "243": "360p WebM",
   "244": "480p WebM",
@@ -74,14 +77,33 @@ const ITAG_LABELS = {
   "249": "Audio WebM",
   "250": "Audio WebM",
   "251": "HQ Audio WebM",
+  "271": "1440p WebM",
+  "278": "144p WebM",
+  "298": "720p60 MP4",
+  "299": "1080p60 MP4",
+  "302": "720p60 WebM",
+  "303": "1080p60 WebM",
+  "308": "1440p60 WebM",
+  "313": "2160p (4K) WebM",
+  "315": "2160p60 (4K) WebM",
+  "394": "144p AV1",
   "395": "240p AV1",
   "396": "360p AV1",
   "397": "480p AV1",
   "398": "720p AV1",
-  "399": "1080p AV1"
+  "399": "1080p AV1",
+  "400": "1440p AV1",
+  "401": "2160p (4K) AV1",
+  "598": "144p WebM",
+  "605": "360p HLS",
+  "606": "480p HLS",
+  "609": "720p HLS",
+  "614": "1080p HLS",
+  "616": "1080p Premium"
 };
 
-const seenMedia = new Map(); // url -> { size, label }
+const seenMedia = new Map(); // normalizedUrl -> { size, label }
+const reqHeadersCache = new Map(); // url -> { referer, origin, cookie }
 let blockedCount = 0;
 
 function extractHost(url) {
@@ -106,7 +128,6 @@ function safePost(payload) {
   } catch (_) {
     port = null;
   }
-  // One-shot fallback so zero media/blocker messages are ever lost during cold boot
   try {
     browser.runtime.sendNativeMessage("day_shield", payload).catch(() => {});
   } catch (_) {}
@@ -117,7 +138,7 @@ function normalizeStreamUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (u.pathname.includes("/videoplayback")) {
-      // Strip byte-range / streaming chunk parameters so downloads get the full stream
+      // Strip byte-range / streaming chunk params so downloader fetches the full stream
       ["range", "rbuf", "rn", "alr", "ump", "srfvp"].forEach((k) => u.searchParams.delete(k));
       return u.toString();
     }
@@ -125,6 +146,25 @@ function normalizeStreamUrl(rawUrl) {
   } catch (_) {
     return rawUrl;
   }
+}
+
+function isSegmentOrJunk(url, mime, sizeBytes) {
+  const m = (mime || "").toLowerCase();
+  // Individual HLS/DASH chunks are NEVER standalone videos — grab the .m3u8/.mpd master playlist instead!
+  if (m === "video/mp2t" || m === "audio/mp2t" || m === "video/iso.segment" || m === "audio/iso.segment") {
+    return true;
+  }
+  const isPlaylist = PLAYLIST_RE.test(url) || m.includes("mpegurl") || m.includes("dash+xml");
+  if (!isPlaylist) {
+    if (JUNK_EXT_RE.test(url)) return true;
+    if (SEGMENT_PATH_RE.test(url) && !url.includes("/videoplayback")) return true;
+    // Skip tiny beacons, error stubs, and 1-second sound effects (< 150 KB when size is known)
+    if (sizeBytes > 0 && sizeBytes < 150 * 1024 && !m.startsWith("audio/")) return true;
+    if (sizeBytes > 0 && sizeBytes < 20 * 1024 && m.startsWith("audio/")) return true;
+  }
+  // Reject tiny empty/broken playlist stubs (valid m3u8/mpd is > 40 bytes)
+  if (isPlaylist && sizeBytes > 0 && sizeBytes < 40) return true;
+  return false;
 }
 
 function deriveStreamInfo(url, mime, sizeBytes, explicitLabel) {
@@ -144,37 +184,50 @@ function deriveStreamInfo(url, mime, sizeBytes, explicitLabel) {
         if (finalMime.startsWith("audio/")) label = "Audio Stream";
         else if (finalMime.startsWith("video/")) label = "Video Stream";
       }
+    } else if (/preview/i.test(u.pathname) && !label) {
+      label = "Preview Clip";
+    } else if (PLAYLIST_RE.test(url) && !label) {
+      if (/master|playlist|index/i.test(u.pathname)) label = "HLS Master";
+      else if (/\d{3,4}p/i.test(url)) {
+        const q = url.match(/(\d{3,4}p)/i);
+        label = q ? `${q[1]} HLS` : "HLS Stream";
+      } else {
+        label = url.toLowerCase().includes(".mpd") ? "DASH Stream" : "HLS Stream";
+      }
     }
   } catch (_) {}
   return { mime: finalMime, size, label };
 }
 
-function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel) {
+function reportMedia(rawUrl, mime, sizeBytes, sourcePage, title, explicitLabel, reqHdrs) {
   if (!config.mediaGrabberEnabled || !rawUrl) return;
   if (!/^https?:\/\//i.test(rawUrl)) return;
-  if (rawUrl.length > 4096) return;
+  if (rawUrl.length > 16384) return;
   if (isBlockedHost(extractHost(rawUrl))) return;
 
   const url = normalizeStreamUrl(rawUrl);
-  // Ignore tiny segment files when not playlists/direct media
-  if (/\.(ts|m4s|key)(\?|#|$)/i.test(url)) return;
-
   const info = deriveStreamInfo(url, mime, sizeBytes, explicitLabel);
+  if (isSegmentOrJunk(url, info.mime, info.size)) return;
+
   const prev = seenMedia.get(url);
   if (prev && (info.size <= prev.size || info.size < 0) && (!info.label || prev.label)) {
     return;
   }
-  if (seenMedia.size > 500) seenMedia.clear();
+  if (seenMedia.size > 1000) seenMedia.clear();
   seenMedia.set(url, { size: info.size, label: info.label });
 
+  const cached = reqHdrs || reqHeadersCache.get(rawUrl) || reqHeadersCache.get(url) || {};
   safePost({
     type: "media",
     url: url,
     mime: info.mime,
     size: info.size,
-    page: sourcePage || "",
+    page: sourcePage || cached.referer || "",
     title: title || "",
-    label: info.label
+    label: info.label,
+    referer: cached.referer || sourcePage || "",
+    origin: cached.origin || "",
+    cookie: cached.cookie || ""
   });
 }
 
@@ -201,7 +254,29 @@ function handleNativeCommand(msg) {
   }
 }
 
-// Request-level ad / tracker / popup blocking + fast URL-based media sniffing
+// Capture Referer/Origin/Cookie for real media URLs so HLS & protected CDNs download full video (never 30-byte 403!)
+browser.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (!config.mediaGrabberEnabled || !details.requestHeaders) return;
+    const url = details.url || "";
+    if (!MEDIA_EXT_RE.test(url) && !url.includes("/videoplayback") && !PLAYLIST_RE.test(url)) return;
+    let referer = "", origin = "", cookie = "";
+    for (const h of details.requestHeaders) {
+      const n = (h.name || "").toLowerCase();
+      if (n === "referer") referer = h.value || "";
+      else if (n === "origin") origin = h.value || "";
+      else if (n === "cookie") cookie = h.value || "";
+    }
+    if (reqHeadersCache.size > 300) reqHeadersCache.clear();
+    const norm = normalizeStreamUrl(url);
+    reqHeadersCache.set(url, { referer, origin, cookie });
+    reqHeadersCache.set(norm, { referer, origin, cookie });
+  },
+  { urls: ["http://*/*", "https://*/*"] },
+  ["requestHeaders"]
+);
+
+// Request-level ad/tracker blocking + instant URL-based stream capture
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
     const url = details.url || "";
@@ -218,7 +293,7 @@ browser.webRequest.onBeforeRequest.addListener(
     if (config.mediaGrabberEnabled) {
       if (url.includes("/videoplayback") || url.includes("googlevideo.com/")) {
         reportMedia(url, "", -1, details.originUrl || details.documentUrl || "", "", "");
-      } else if (MEDIA_EXT_RE.test(url)) {
+      } else if (PLAYLIST_RE.test(url) || MEDIA_EXT_RE.test(url)) {
         const m = url.match(MEDIA_EXT_RE);
         const ext = m ? m[1].toLowerCase() : "";
         const guessMime =
@@ -226,7 +301,7 @@ browser.webRequest.onBeforeRequest.addListener(
           ext === "mpd" ? "application/dash+xml" :
           ["mp3", "m4a", "aac", "ogg", "oga", "wav", "flac"].includes(ext) ? `audio/${ext}` :
           `video/${ext || "mp4"}`;
-        reportMedia(url, guessMime, -1, details.originUrl || details.documentUrl || "", "", ext.toUpperCase());
+        reportMedia(url, guessMime, -1, details.originUrl || details.documentUrl || "", "", "");
       }
     }
     return {};
@@ -235,7 +310,7 @@ browser.webRequest.onBeforeRequest.addListener(
   ["blocking"]
 );
 
-// Header-level MIME, Content-Length & Content-Range media sniffing (catches extension-less CDN URLs!)
+// Header-level MIME, Content-Length & Content-Range sniffing (skips .ts/iso.segment chunks!)
 browser.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (!config.mediaGrabberEnabled || !details.responseHeaders) return;
@@ -257,16 +332,16 @@ browser.webRequest.onHeadersReceived.addListener(
     }
     const finalSize = crangeTotal > 0 ? crangeTotal : clen;
     const isMediaMime =
-      ctype.startsWith("video/") ||
-      ctype.startsWith("audio/") ||
       ctype === "application/vnd.apple.mpegurl" ||
       ctype === "application/x-mpegurl" ||
       ctype === "application/dash+xml" ||
+      (ctype.startsWith("video/") && ctype !== "video/mp2t" && ctype !== "video/iso.segment") ||
+      (ctype.startsWith("audio/") && ctype !== "audio/mp2t" && ctype !== "audio/iso.segment") ||
       ((ctype === "application/octet-stream" || ctype === "binary/octet-stream") &&
-        (crangeTotal > 50 * 1024 || isAttachment) &&
+        (crangeTotal > 150 * 1024 || isAttachment) &&
         MEDIA_EXT_RE.test(details.url || ""));
 
-    if (isMediaMime && (finalSize === -1 || finalSize > 30 * 1024 || ctype.includes("mpegurl") || ctype.includes("dash"))) {
+    if (isMediaMime) {
       reportMedia(details.url, ctype, finalSize, details.originUrl || details.documentUrl || "", "", "");
     }
   },
@@ -274,7 +349,6 @@ browser.webRequest.onHeadersReceived.addListener(
   ["responseHeaders"]
 );
 
-// Receive pre-play DOM & script-discovered media sources from content.js
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "get_config") {

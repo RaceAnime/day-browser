@@ -353,6 +353,7 @@ private fun DayBrowserRoot(
     var showAddDownloadDialog by remember { mutableStateOf(false) }
     var newDlUrl by remember { mutableStateOf("") }
     var libraryTab by remember { mutableIntStateOf(0) }
+    var mediaFilterTab by remember { mutableIntStateOf(0) } // 0 = This Page, 1 = All
 
     // Update checker state
     var checkingUpdate by remember { mutableStateOf(false) }
@@ -837,12 +838,19 @@ private fun DayBrowserRoot(
 
     // === MEDIA GRABBER SHEET ===
     if (showMedia) {
+        val curHost = hostLabel(activeTab?.url.orEmpty())
+        val pageMatches = if (curHost.isBlank()) mediaList else mediaList.filter {
+            val mp = hostLabel(it.pageUrl)
+            mp == curHost || it.pageUrl.isBlank()
+        }
+        val displayedMedia = if (mediaFilterTab == 0 && pageMatches.isNotEmpty()) pageMatches else mediaList
+
         ModalBottomSheet(onDismissRequest = { showMedia = false }, containerColor = palette.surface) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 26.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Rounded.VideoLibrary, null, tint = palette.gold)
-                        Text("Media Grabber (${mediaList.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = palette.ink)
+                        Text("Media Grabber (${displayedMedia.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = palette.ink)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = {
@@ -858,17 +866,32 @@ private fun DayBrowserRoot(
                         }
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                if (mediaList.isEmpty()) {
+                if (mediaList.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                        listOf("This Page (${pageMatches.size})", "All (${mediaList.size})").forEachIndexed { idx, label ->
+                            val sel = mediaFilterTab == idx
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (sel) palette.goldSoft else palette.surfaceElevated,
+                                border = BorderStroke(1.dp, if (sel) palette.gold else palette.border),
+                                modifier = Modifier.clip(RoundedCornerShape(50)).clickable { mediaFilterTab = idx }
+                            ) {
+                                Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) palette.gold else palette.muted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                if (displayedMedia.isEmpty()) {
                     Text(
-                        "Day Browser scans HTML, meta tags, scripts, and network streams automatically — even before playing.\n\nIf a site loads videos dynamically, tap Rescan or start playback for 1 second. (DRM-protected streams are skipped.)",
+                        "Day Browser filters out tiny segments & thumbnails and ranks HLS Master playlists + highest resolution (4K/1080p/720p) first.\n\nIf a site loads videos dynamically, tap Rescan or play for 1 second. (DRM-protected streams cannot be grabbed.)",
                         fontSize = 13.sp,
                         color = palette.muted,
                         modifier = Modifier.padding(vertical = 20.dp)
                     )
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxHeight(0.55f)) {
-                        items(mediaList, key = { it.url }) { m ->
+                        items(displayedMedia, key = { it.url }) { m ->
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
@@ -882,7 +905,7 @@ private fun DayBrowserRoot(
                                     Text(m.displayName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     val tag = m.qualityLabel.ifBlank {
                                         when {
-                                            m.isHls -> "HLS Stream"
+                                            m.isHls -> "HLS Master"
                                             m.isDash -> "DASH"
                                             m.isAudio -> "Audio"
                                             else -> "Video"
@@ -891,7 +914,7 @@ private fun DayBrowserRoot(
                                     Text(
                                         "$tag · ${DownloadEngine.formatBytes(m.sizeBytes)} · ${hostLabel(m.url)}",
                                         fontSize = 11.sp,
-                                        color = palette.gold,
+                                        color = if (m.isPreview) palette.muted else palette.gold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -908,7 +931,16 @@ private fun DayBrowserRoot(
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(palette.gold)
                                         .clickable {
-                                            DownloadEngine.enqueue(context, m.url, m.displayName, m.pageUrl, m.mime, settings)
+                                            DownloadEngine.enqueue(
+                                                context = context,
+                                                url = m.url,
+                                                suggestedName = m.displayName,
+                                                referer = m.referer.ifBlank { m.pageUrl },
+                                                mimeType = m.mime,
+                                                settings = settings,
+                                                origin = m.origin,
+                                                cookie = m.cookie
+                                            )
                                             showMedia = false
                                             showDownloads = true
                                         }
@@ -969,10 +1001,10 @@ private fun DayBrowserRoot(
                                         val statusLabel = when (d.status) {
                                             DownloadStatus.DOWNLOADING -> {
                                                 val spd = if (d.speedBytesPerSec > 0) "${DownloadEngine.formatBytes(d.speedBytesPerSec)}/s" else "Connecting…"
-                                                if (d.isHls) "HLS ${d.downloadedBytes}/${d.totalBytes} segs · $spd"
+                                                if (d.isHls) "HLS ${d.downloadedBytes}/${d.totalBytes} segs · ${DownloadEngine.formatBytes(d.hlsBytes)} · $spd"
                                                 else "${DownloadEngine.formatBytes(d.downloadedBytes)} / ${DownloadEngine.formatBytes(d.totalBytes)} · $spd"
                                             }
-                                            DownloadStatus.COMPLETED -> "Done · ${DownloadEngine.formatBytes(d.totalBytes)}"
+                                            DownloadStatus.COMPLETED -> if (d.isHls) "Done · ${DownloadEngine.formatBytes(d.hlsBytes)}" else "Done · ${DownloadEngine.formatBytes(d.totalBytes)}"
                                             DownloadStatus.PAUSED -> d.error.ifBlank { "Paused" }
                                             DownloadStatus.FAILED -> d.error.ifBlank { "Failed" }
                                             else -> "Queued"

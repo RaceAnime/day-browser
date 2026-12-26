@@ -58,11 +58,32 @@ data class GrabbedMedia(
     val pageUrl: String,
     val title: String,
     val qualityLabel: String = "",
+    val referer: String = "",
+    val origin: String = "",
+    val cookie: String = "",
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     val isHls: Boolean get() = url.contains(".m3u8", ignoreCase = true) || mime.contains("mpegurl", ignoreCase = true)
     val isDash: Boolean get() = url.contains(".mpd", ignoreCase = true) || mime.contains("dash", ignoreCase = true)
     val isAudio: Boolean get() = mime.startsWith("audio/") || Regex("\\.(mp3|m4a|aac|ogg|wav|flac)(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(url)
+    val isPreview: Boolean get() = qualityLabel.contains("preview", true) || url.contains("preview", true)
+    val rankScore: Int
+        get() {
+            var s = 0
+            if (isPreview) s -= 500
+            if (isHls && qualityLabel.contains("Master", true)) s += 1200
+            else if (isHls) s += 900
+            if (qualityLabel.contains("2160p") || qualityLabel.contains("4K")) s += 800
+            else if (qualityLabel.contains("1440p")) s += 700
+            else if (qualityLabel.contains("1080p")) s += 600
+            else if (qualityLabel.contains("720p")) s += 500
+            else if (qualityLabel.contains("480p")) s += 350
+            else if (qualityLabel.contains("360p")) s += 250
+            if (sizeBytes > 10 * 1024 * 1024L) s += 120
+            else if (sizeBytes > 1024 * 1024L) s += 60
+            if (isAudio) s += 100
+            return s
+        }
     val displayName: String
         get() {
             val fromPath = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
