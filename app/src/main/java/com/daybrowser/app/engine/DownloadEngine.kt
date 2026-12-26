@@ -61,6 +61,9 @@ data class DownloadTask(
     val isHls: Boolean = false,
     val hlsBytes: Long = 0L,
     val thumbnailUrl: String = "",
+    val audioUrl: String = "",
+    val audioMime: String = "",
+    val statusNote: String = "",
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val progress: Float
@@ -91,7 +94,9 @@ object DownloadEngine {
         settings: BrowserSettings,
         origin: String = "",
         cookie: String = "",
-        thumbnailUrl: String = ""
+        thumbnailUrl: String = "",
+        audioUrl: String = "",
+        audioMime: String = ""
     ): String {
         val cleanName = sanitizeName(suggestedName.ifBlank { guessFileName(url, null) })
         val isHls = url.contains(".m3u8", ignoreCase = true) || mimeType.contains("mpegurl", ignoreCase = true)
@@ -104,7 +109,9 @@ object DownloadEngine {
             mimeType = mimeType.ifBlank { "application/octet-stream" },
             threads = settings.downloadThreads.coerceIn(1, 16),
             isHls = isHls,
-            thumbnailUrl = thumbnailUrl
+            thumbnailUrl = thumbnailUrl,
+            audioUrl = audioUrl,
+            audioMime = audioMime
         )
         _tasks.update { listOf(task) + it }
         startTask(context.applicationContext, task.id, settings)
@@ -142,10 +149,10 @@ object DownloadEngine {
 
         jobs[id] = scope.launch {
             try {
-                if (existing.isHls) {
-                    downloadHls(context, existing, settings, flag)
-                } else {
-                    downloadHttp(context, existing, settings, flag)
+                when {
+                    existing.isHls -> downloadHls(context, existing, settings, flag)
+                    existing.audioUrl.isNotBlank() -> downloadAndMuxAdaptive(context, existing, settings, flag)
+                    else -> downloadHttp(context, existing, settings, flag)
                 }
             } catch (e: Exception) {
                 if (flag.get()) {
@@ -160,6 +167,129 @@ object DownloadEngine {
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun downloadAndMuxAdaptive(
+        context: Context,
+        task: DownloadTask,
+        settings: BrowserSettings,
+        paused: AtomicBoolean
+    ) = coroutineScope {
+        val proxy = buildProxy(settings)
+        val workDir = File(context.cacheDir, "day_dl/${task.id}").apply { mkdirs() }
+        val videoFile = File(workDir, "video.mp4")
+        val audioFile = File(workDir, "audio.m4a")
+        val muxedFile = File(workDir, "muxed.mp4")
+
+        val vProbe = probeRemote(task, proxy)
+        val aTask = task.copy(url = task.audioUrl, mimeType = task.audioMime.ifBlank { "audio/mp4" })
+        val aProbe = probeRemote(aTask, proxy)
+        val combinedTotal = (if (vProbe.contentLength > 0) vProbe.contentLength else 0L) +
+            (if (aProbe.contentLength > 0) aProbe.contentLength else 0L)
+
+        updateTask(task.id) {
+            it.copy(
+                totalBytes = if (combinedTotal > 0) combinedTotal else -1L,
+                statusNote = "Downloading HD video…"
+            )
+        }
+
+        val downloaded = AtomicLong(0L)
+        var lastTime = System.currentTimeMillis()
+        var lastBytes = 0L
+
+        fun tick(delta: Long) {
+            val nowB = downloaded.addAndGet(delta)
+            val now = System.currentTimeMillis()
+            if (now - lastTime >= 350L) {
+                val spd = ((nowB - lastBytes) * 1000L) / (now - lastTime).coerceAtLeast(1L)
+                lastTime = now; lastBytes = nowB
+                updateTask(task.id) { it.copy(downloadedBytes = nowB, speedBytesPerSec = spd.coerceAtLeast(0L)) }
+            }
+        }
+
+        // 1. Download HD video stream (multi-threaded Range up to 16x!)
+        val vThreads = if (vProbe.supportsRange && vProbe.contentLength > 512 * 1024L) task.threads.coerceIn(2, 16) else 1
+        if (vThreads > 1) {
+            val chunkSize = (vProbe.contentLength + vThreads - 1L) / vThreads
+            val parts = (0 until vThreads).map { File(workDir, "vp_$it.bin") }
+            parts.mapIndexed { idx, pf ->
+                async(Dispatchers.IO) {
+                    val s = idx * chunkSize
+                    val e = minOf(s + chunkSize - 1L, vProbe.contentLength - 1L)
+                    if (s > e) return@async
+                    val done = if (pf.exists()) pf.length() else 0L
+                    if (done > 0) tick(done.coerceAtMost(e - s + 1L))
+                    if (done >= e - s + 1L) return@async
+                    downloadRangeWithRetry(task, proxy, pf, s + done, e, done > 0, paused, ::tick)
+                }
+            }.awaitAll()
+            if (paused.get()) return@coroutineScope
+            FileOutputStream(videoFile).use { out ->
+                val buf = ByteArray(64 * 1024)
+                parts.forEach { pf ->
+                    if (pf.exists()) FileInputStream(pf).use { ins ->
+                        var n: Int; while (ins.read(buf).also { n = it } != -1) out.write(buf, 0, n)
+                    }
+                    pf.delete()
+                }
+            }
+        } else {
+            val conn = openConnWithRedirects(task.url, task, proxy)
+            if (conn.responseCode !in 200..299) { conn.disconnect(); error("Video HTTP ${conn.responseCode}") }
+            FileOutputStream(videoFile).use { fos ->
+                BufferedInputStream(conn.inputStream, 64 * 1024).use { ins ->
+                    val buf = ByteArray(64 * 1024)
+                    while (!paused.get()) {
+                        val n = ins.read(buf); if (n == -1) break
+                        fos.write(buf, 0, n); tick(n.toLong())
+                    }
+                }
+            }
+            conn.disconnect()
+            if (paused.get()) return@coroutineScope
+        }
+
+        // 2. Download AAC audio stream
+        updateTask(task.id) { it.copy(statusNote = "Downloading audio track…") }
+        val aConn = openConnWithRedirects(aTask.url, aTask, proxy)
+        if (aConn.responseCode !in 200..299) { aConn.disconnect(); error("Audio HTTP ${aConn.responseCode}") }
+        FileOutputStream(audioFile).use { fos ->
+            BufferedInputStream(aConn.inputStream, 64 * 1024).use { ins ->
+                val buf = ByteArray(64 * 1024)
+                while (!paused.get()) {
+                    val n = ins.read(buf); if (n == -1) break
+                    fos.write(buf, 0, n); tick(n.toLong())
+                }
+            }
+        }
+        aConn.disconnect()
+        if (paused.get()) return@coroutineScope
+
+        // 3. Losslessly merge video + audio using Android hardware MediaMuxer!
+        updateTask(task.id) { it.copy(statusNote = "Muxing HD video + audio…", speedBytesPerSec = 0L) }
+        val isWebm = task.mimeType.contains("webm", true)
+        Mp4AudioVideoMuxer.mux(videoFile, audioFile, muxedFile, isWebm = isWebm)
+
+        val finalSize = muxedFile.length()
+        val finalName = sanitizeName(task.fileName.substringBeforeLast('.') + if (isWebm) ".webm" else ".mp4")
+        val finalMime = if (isWebm) "video/webm" else "video/mp4"
+        val saved = saveToDownloads(context, finalName, finalMime) { out ->
+            FileInputStream(muxedFile).use { ins -> ins.copyTo(out, 64 * 1024) }
+        }
+        workDir.deleteRecursively()
+        updateTask(task.id) {
+            it.copy(
+                fileName = finalName,
+                mimeType = finalMime,
+                status = DownloadStatus.COMPLETED,
+                downloadedBytes = finalSize,
+                totalBytes = finalSize,
+                speedBytesPerSec = 0L,
+                statusNote = "",
+                savedUri = saved
+            )
         }
     }
 

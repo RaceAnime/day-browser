@@ -76,6 +76,14 @@ object DayGeckoEngine {
     private val _addonStatus = MutableStateFlow<String?>(null)
     val addonStatus: StateFlow<String?> = _addonStatus
 
+    private val _extracting = MutableStateFlow(false)
+    val extracting: StateFlow<Boolean> = _extracting
+
+    private val _extractError = MutableStateFlow<String?>(null)
+    val extractError: StateFlow<String?> = _extractError
+
+    private val extractedPages = mutableSetOf<String>()
+
     private val _pendingInstall = MutableStateFlow<PendingAddonInstall?>(null)
     val pendingInstall: StateFlow<PendingAddonInstall?> = _pendingInstall
 
@@ -311,7 +319,9 @@ object DayGeckoEngine {
                         cookie = entry.cookie.ifBlank { prev.cookie },
                         thumbnailUrl = entry.thumbnailUrl.ifBlank { prev.thumbnailUrl },
                         durationSec = if (entry.durationSec > 0L) entry.durationSec else prev.durationSec,
-                        bandwidthBps = if (entry.bandwidthBps > 0L) entry.bandwidthBps else prev.bandwidthBps
+                        bandwidthBps = if (entry.bandwidthBps > 0L) entry.bandwidthBps else prev.bandwidthBps,
+                        audioUrl = entry.audioUrl.ifBlank { prev.audioUrl },
+                        audioMime = entry.audioMime.ifBlank { prev.audioMime }
                     )
                 } else entry
             }
@@ -362,8 +372,30 @@ object DayGeckoEngine {
             )
     }
 
+    fun extractRichStreams(pageUrl: String, force: Boolean = false) {
+        if (!YouTubeExtractor.isSupportedUrl(pageUrl)) return
+        if (!force && !extractedPages.add(pageUrl)) return
+        if (force) extractedPages.add(pageUrl)
+
+        _extracting.value = true
+        _extractError.value = null
+        probeScope.launch {
+            val res = YouTubeExtractor.extract(pageUrl)
+            if (res.streams.isNotEmpty()) {
+                mergeMediaEntries(res.streams)
+                _extractError.value = null
+            } else if (res.error.isNotBlank()) {
+                _extractError.value = res.error
+            }
+            _extracting.value = false
+        }
+    }
+
     fun rescanActivePage(pageUrl: String = "") {
         probedHlsUrls.clear()
+        if (YouTubeExtractor.isSupportedUrl(pageUrl)) {
+            extractRichStreams(pageUrl, force = true)
+        }
         runCatching {
             shieldPort?.postMessage(JSONObject().put("type", "rescan").put("pageUrl", pageUrl))
         }
@@ -389,6 +421,8 @@ object DayGeckoEngine {
     fun clearGrabbedMedia() {
         _mediaList.value = emptyList()
         probedHlsUrls.clear()
+        extractedPages.clear()
+        _extractError.value = null
         runCatching {
             shieldPort?.postMessage(JSONObject().put("type", "clear_media"))
         }

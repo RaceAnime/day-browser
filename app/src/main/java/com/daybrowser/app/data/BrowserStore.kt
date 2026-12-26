@@ -65,6 +65,8 @@ data class GrabbedMedia(
     val durationSec: Long = -1L,
     val bandwidthBps: Long = 0L,
     val tabId: Int = -1,
+    val audioUrl: String = "",
+    val audioMime: String = "",
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     val isHls: Boolean get() = url.contains(".m3u8", ignoreCase = true) || mime.contains("mpegurl", ignoreCase = true)
@@ -95,6 +97,7 @@ data class GrabbedMedia(
                 return fromPath
             }
             val safeTitle = title.replace(Regex("[^A-Za-z0-9._ -]"), "").trim().take(42)
+            val qShort = qualityLabel.substringBefore(' ').replace(Regex("[^A-Za-z0-9]"), "").take(10)
             val ext = when {
                 isHls -> "ts"
                 mime.contains("webm", ignoreCase = true) -> "webm"
@@ -102,7 +105,8 @@ data class GrabbedMedia(
                 isAudio -> "mp3"
                 else -> "mp4"
             }
-            return if (safeTitle.isNotEmpty()) "$safeTitle.$ext" else "media_${detectedAt % 100000}.$ext"
+            val tagPart = if (qShort.isNotBlank() && (qShort.contains('p') || qShort.contains('k'))) " [$qShort]" else ""
+            return if (safeTitle.isNotEmpty()) "$safeTitle$tagPart.$ext" else "media_${detectedAt % 100000}$tagPart.$ext"
         }
 }
 

@@ -339,6 +339,8 @@ private fun DayBrowserRoot(
     val addonMessage by DayGeckoEngine.addonMessage.collectAsState()
     val addonStatus by DayGeckoEngine.addonStatus.collectAsState()
     val pendingInstall by DayGeckoEngine.pendingInstall.collectAsState()
+    val extractingStreams by DayGeckoEngine.extracting.collectAsState()
+    val extractError by DayGeckoEngine.extractError.collectAsState()
     val downloads by DownloadEngine.tasks.collectAsState()
     var allowPrivateAddon by remember { mutableStateOf(true) }
 
@@ -411,6 +413,10 @@ private fun DayBrowserRoot(
                 if (!isPrivate && safeUrl.startsWith("http")) {
                     val curTitle = tabs.firstOrNull { it.id == tabId }?.title.orEmpty()
                     onAddHistory(curTitle, safeUrl)
+                }
+                // Automatically extract ALL YouTube/SoundCloud/Bandcamp HD qualities BEFORE pressing Play!
+                if (safeUrl.startsWith("http")) {
+                    DayGeckoEngine.extractRichStreams(safeUrl, force = false)
                 }
             }
 
@@ -908,6 +914,18 @@ private fun DayBrowserRoot(
                         }
                     }
                 }
+                if (extractingStreams) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    ) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, color = palette.gold, modifier = Modifier.size(15.dp))
+                        Text("Extracting 4K / 1080p / 720p / Audio qualities…", fontSize = 12.sp, color = palette.gold, fontWeight = FontWeight.SemiBold)
+                    }
+                } else if (!extractError.isNullOrBlank()) {
+                    Text(extractError!!, fontSize = 11.sp, color = palette.danger, modifier = Modifier.padding(bottom = 6.dp))
+                }
                 Spacer(Modifier.height(4.dp))
                 if (displayedMedia.isEmpty()) {
                     Text(
@@ -981,7 +999,9 @@ private fun DayBrowserRoot(
                                                 settings = settings,
                                                 origin = m.origin,
                                                 cookie = m.cookie,
-                                                thumbnailUrl = m.thumbnailUrl
+                                                thumbnailUrl = m.thumbnailUrl,
+                                                audioUrl = m.audioUrl,
+                                                audioMime = m.audioMime
                                             )
                                             showMedia = false
                                             showDownloads = true
@@ -1051,9 +1071,13 @@ private fun DayBrowserRoot(
                                         Text(d.fileName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         val statusLabel = when (d.status) {
                                             DownloadStatus.DOWNLOADING -> {
-                                                val spd = if (d.speedBytesPerSec > 0) "${DownloadEngine.formatBytes(d.speedBytesPerSec)}/s" else "Connecting…"
-                                                if (d.isHls) "HLS ${d.downloadedBytes}/${d.totalBytes} segs · ${DownloadEngine.formatBytes(d.hlsBytes)} · $spd"
-                                                else "${DownloadEngine.formatBytes(d.downloadedBytes)} / ${DownloadEngine.formatBytes(d.totalBytes)} · $spd"
+                                                if (d.statusNote.isNotBlank() && d.statusNote.contains("Muxing")) d.statusNote
+                                                else {
+                                                    val spd = if (d.speedBytesPerSec > 0) "${DownloadEngine.formatBytes(d.speedBytesPerSec)}/s" else "Connecting…"
+                                                    val prefix = if (d.statusNote.isNotBlank()) "${d.statusNote} · " else ""
+                                                    if (d.isHls) "HLS ${d.downloadedBytes}/${d.totalBytes} segs · ${DownloadEngine.formatBytes(d.hlsBytes)} · $spd"
+                                                    else "$prefix${DownloadEngine.formatBytes(d.downloadedBytes)} / ${DownloadEngine.formatBytes(d.totalBytes)} · $spd"
+                                                }
                                             }
                                             DownloadStatus.COMPLETED -> if (d.isHls) "Done · ${DownloadEngine.formatBytes(d.hlsBytes)}" else "Done · ${DownloadEngine.formatBytes(d.totalBytes)}"
                                             DownloadStatus.PAUSED -> d.error.ifBlank { "Paused" }

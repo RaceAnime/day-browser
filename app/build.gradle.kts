@@ -14,8 +14,8 @@ android {
         applicationId = "com.daybrowser.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1300
-        versionName = "1.3.0"
+        versionCode = 2000
+        versionName = "2.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -65,6 +65,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
     }
 
     kotlinOptions {
@@ -86,6 +87,10 @@ android {
 dependencies {
     // Mozilla GeckoView (MPL-2.0): genuine Firefox WebExtensions (.xpi), DoH, ContentBlocking
     implementation("org.mozilla.geckoview:geckoview-arm64-v8a:136.0.20250317200840")
+
+    // NewPipeExtractor (GPL-3.0, pure Java, ~2 MB): extracts ALL YouTube HD qualities (4K/1440p/1080p/720p/Audio)
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.4")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
