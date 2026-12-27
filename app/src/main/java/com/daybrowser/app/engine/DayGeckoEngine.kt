@@ -57,9 +57,14 @@ object DayGeckoEngine {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val probedHlsUrls = mutableSetOf<String>()
+    private val blobFileNames = java.util.concurrent.ConcurrentHashMap<String, String>()
     private var runtime: GeckoRuntime? = null
+    private var appContext: Context? = null
     private var shieldPort: WebExtension.Port? = null
     private var currentSettings: BrowserSettings = BrowserSettings()
+    var onBlobDownloaded: ((String) -> Unit)? = null
+
+    fun popBlobName(url: String): String? = blobFileNames.remove(url)?.takeIf { it.isNotBlank() }
 
     private val _mediaList = MutableStateFlow<List<GrabbedMedia>>(emptyList())
     val mediaList: StateFlow<List<GrabbedMedia>> = _mediaList
@@ -94,6 +99,7 @@ object DayGeckoEngine {
         settings: BrowserSettings,
         onBlockedIncrement: () -> Unit
     ): GeckoRuntime {
+        appContext = context.applicationContext
         currentSettings = settings
         onTotalBlockedInc = onBlockedIncrement
         runtime?.let { return it }
@@ -248,6 +254,29 @@ object DayGeckoEngine {
                 _blockedSessionCount.update { it + 1L }
                 mainHandler.post { onTotalBlockedInc?.invoke() }
             }
+            "blob_meta" -> {
+                val u = json.optString("url")
+                val n = json.optString("name")
+                if (u.isNotBlank() && n.isNotBlank()) {
+                    if (blobFileNames.size > 60) blobFileNames.clear()
+                    blobFileNames[u] = n
+                }
+            }
+            "blob_download" -> {
+                val ctx = appContext ?: return
+                val dataUrl = json.optString("dataUrl")
+                val sourceUrl = json.optString("url")
+                if (dataUrl.isNotBlank()) {
+                    val name = json.optString("name").ifBlank { blobFileNames.remove(sourceUrl).orEmpty() }
+                    val mime = json.optString("mime")
+                    val id = DownloadEngine.saveBase64Download(ctx, name, mime, dataUrl, sourceUrl = sourceUrl) { savedName ->
+                        mainHandler.post { onBlobDownloaded?.invoke(savedName) }
+                    }
+                    if (id.isNotBlank() && name.isNotBlank()) {
+                        blobFileNames.remove(sourceUrl)
+                    }
+                }
+            }
             "page_thumb" -> {
                 val pg = json.optString("page")
                 val th = json.optString("thumb")
@@ -279,7 +308,8 @@ object DayGeckoEngine {
                         origin = json.optString("origin"),
                         cookie = json.optString("cookie"),
                         thumbnailUrl = json.optString("thumb"),
-                        tabId = json.optInt("tabId", -1)
+                        tabId = json.optInt("tabId", -1),
+                        category = json.optString("category")
                     )
                     mergeMediaEntries(listOf(entry))
                     // Auto-expand HLS master playlists into real qualities (1080p/720p/480p) + runtime duration!
@@ -321,7 +351,8 @@ object DayGeckoEngine {
                         durationSec = if (entry.durationSec > 0L) entry.durationSec else prev.durationSec,
                         bandwidthBps = if (entry.bandwidthBps > 0L) entry.bandwidthBps else prev.bandwidthBps,
                         audioUrl = entry.audioUrl.ifBlank { prev.audioUrl },
-                        audioMime = entry.audioMime.ifBlank { prev.audioMime }
+                        audioMime = entry.audioMime.ifBlank { prev.audioMime },
+                        category = entry.category.ifBlank { prev.category }
                     )
                 } else entry
             }
@@ -330,7 +361,7 @@ object DayGeckoEngine {
                     .thenByDescending { it.bandwidthBps }
                     .thenByDescending { it.sizeBytes }
                     .thenByDescending { it.detectedAt }
-            ).take(120)
+            ).take(250)
         }
     }
 

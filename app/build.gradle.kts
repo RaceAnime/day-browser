@@ -14,8 +14,8 @@ android {
         applicationId = "com.daybrowser.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2000
-        versionName = "2.0.0"
+        versionCode = 3000
+        versionName = "3.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -78,6 +78,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            pickFirsts += "**/libc++_shared.so"
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -91,6 +94,23 @@ dependencies {
     // NewPipeExtractor (GPL-3.0, pure Java, ~2 MB): extracts ALL YouTube HD qualities (4K/1440p/1080p/720p/Audio)
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.4")
+
+    // FFmpeg Media Studio (16KB-ready arm64-v8a build, LGPL-3.0)
+    implementation("com.mrljdx:ffmpeg-kit-full:6.1.4")
+
+    // Built-in Media3 / ExoPlayer video & audio player (+ HLS .m3u8 live streaming)
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
+
+    // Biometric unlock for Private Vault
+    implementation("androidx.biometric:biometric:1.1.0")
+
+    // Archive extraction (ZIP / TAR / GZ)
+    implementation("org.apache.commons:commons-compress:1.27.1")
+
+    // QR code generation for LAN Wi-Fi File Share
+    implementation("com.google.zxing:core:3.5.3")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)

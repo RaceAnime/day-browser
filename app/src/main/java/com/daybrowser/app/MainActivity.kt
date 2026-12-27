@@ -18,6 +18,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -56,19 +57,24 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -113,6 +119,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
@@ -131,15 +138,22 @@ import com.daybrowser.app.data.DohProvider
 import com.daybrowser.app.data.HistoryEntry
 import com.daybrowser.app.data.ProxyType
 import com.daybrowser.app.data.SearchEngine
+import com.daybrowser.app.engine.ArchiveTool
 import com.daybrowser.app.engine.DayGeckoEngine
 import com.daybrowser.app.engine.DownloadEngine
 import com.daybrowser.app.engine.DownloadStatus
+import com.daybrowser.app.engine.FfmpegStudioEngine
 import com.daybrowser.app.engine.HlsProbe
+import com.daybrowser.app.engine.LanShareServer
+import com.daybrowser.app.engine.StudioOperation
 import com.daybrowser.app.engine.ThumbnailLoader
 import com.daybrowser.app.engine.UpdateCheckResult
 import com.daybrowser.app.engine.UpdateChecker
+import com.daybrowser.app.engine.VaultManager
 import com.daybrowser.app.ui.DayPalette
 import com.daybrowser.app.ui.DayTheme
+import com.daybrowser.app.ui.MediaPlayerDialog
+import com.daybrowser.app.ui.PowerToolsSheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -153,6 +167,23 @@ import java.net.URLEncoder
 import java.util.UUID
 
 private const val HOME_URL = "about:blank"
+
+private data class PlayingMediaItem(
+    val title: String,
+    val uri: Uri,
+    val headers: Map<String, String> = emptyMap()
+)
+
+private data class ContextMenuTarget(
+    val type: Int,
+    val linkUri: String?,
+    val srcUri: String?,
+    val title: String?,
+    val textContent: String?,
+    val linkText: String?,
+    val altText: String?,
+    val pageUrl: String
+)
 
 private data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
@@ -240,9 +271,10 @@ private fun openDownloadedUri(context: Context, uri: Uri, mime: String) {
     }
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DownloadEngine.init(applicationContext)
         val store = BrowserStore(this)
         val incomingUrl = extractIncomingUrl(intent)
 
@@ -355,12 +387,26 @@ private fun DayBrowserRoot(
     var showDownloads by remember { mutableStateOf(false) }
     var showAddons by remember { mutableStateOf(false) }
     var showShield by remember { mutableStateOf(false) }
+    var showPowerTools by remember { mutableStateOf(false) }
+    var powerToolsTab by remember { mutableIntStateOf(0) }
+    var powerToolsInitialUri by remember { mutableStateOf<Uri?>(null) }
+    var playingMedia by remember { mutableStateOf<PlayingMediaItem?>(null) }
+    var busyToolTaskId by remember { mutableStateOf<String?>(null) }
     var showLibrary by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        DownloadEngine.init(context)
+        DayGeckoEngine.onBlobDownloaded = { savedName ->
+            Toast.makeText(context, "Saved $savedName", Toast.LENGTH_SHORT).show()
+            showDownloads = true
+        }
+    }
     var showSettings by remember { mutableStateOf(false) }
     var showAddDownloadDialog by remember { mutableStateOf(false) }
     var newDlUrl by remember { mutableStateOf("") }
     var libraryTab by remember { mutableIntStateOf(0) }
     var mediaFilterTab by remember { mutableIntStateOf(0) } // 0 = This Page, 1 = All
+    var grabCategoryTab by remember { mutableIntStateOf(0) } // 0=All, 1=Media, 2=Files, 3=Images
+    var contextTarget by remember { mutableStateOf<ContextMenuTarget?>(null) }
 
     // Update checker state
     var checkingUpdate by remember { mutableStateOf(false) }
@@ -462,17 +508,103 @@ private fun DayBrowserRoot(
                 updateTab(tabId) { it.copy(title = clean) }
             }
 
+            override fun onContextMenu(
+                s: GeckoSession,
+                screenX: Int,
+                screenY: Int,
+                element: GeckoSession.ContentDelegate.ContextElement
+            ) {
+                val pageUrl = tabs.firstOrNull { it.id == tabId }?.url.orEmpty()
+                val link = element.linkUri?.takeIf { it.isNotBlank() }
+                val src = element.srcUri?.takeIf { it.isNotBlank() }
+                val txt = element.textContent?.takeIf { it.isNotBlank() }
+                val lt = if (!link.isNullOrBlank()) txt else null
+                // Open rich context sheet on ANY link, image, video, audio, or element
+                contextTarget = ContextMenuTarget(
+                    type = element.type,
+                    linkUri = link,
+                    srcUri = src,
+                    title = element.title?.takeIf { it.isNotBlank() },
+                    textContent = txt,
+                    linkText = lt,
+                    altText = element.altText?.takeIf { it.isNotBlank() },
+                    pageUrl = pageUrl
+                )
+            }
+
             override fun onExternalResponse(s: GeckoSession, response: WebResponse) {
                 val dlUrl = response.uri
-                if (dlUrl.contains(".xpi", ignoreCase = true)) {
+                if (dlUrl.contains(".xpi", ignoreCase = true) && dlUrl.startsWith("http")) {
                     DayGeckoEngine.installAddonFromUri(dlUrl)
                     return
                 }
-                val mime = response.headers["Content-Type"] ?: response.headers["content-type"] ?: "application/octet-stream"
-                val suggested = dlUrl.substringBefore('?').substringAfterLast('/').ifBlank { "download.bin" }
+                val disp = response.headers.entries.firstOrNull { it.key.equals("Content-Disposition", true) }?.value
+                val parsedName = DownloadEngine.parseContentDispositionFileName(disp)
+                val mime = (response.headers.entries.firstOrNull { it.key.equals("Content-Type", true) }?.value
+                    ?: "application/octet-stream").substringBefore(';').trim()
+                val contentLength = response.headers.entries.firstOrNull { it.key.equals("Content-Length", true) }
+                    ?.value?.toLongOrNull() ?: -1L
                 val referer = tabs.firstOrNull { it.id == tabId }?.url.orEmpty()
-                DownloadEngine.enqueue(context, dlUrl, suggested, referer, mime.substringBefore(';').trim(), settings)
-                Toast.makeText(context, "Downloading with ${settings.downloadThreads}x threads…", Toast.LENGTH_SHORT).show()
+
+                if (dlUrl.startsWith("blob:", ignoreCase = true)) {
+                    val blobHintName = DayGeckoEngine.popBlobName(dlUrl)
+                    val blobSuggested = blobHintName ?: parsedName ?: "download_${System.currentTimeMillis() % 100000}"
+                    val blobBody = response.body
+                    if (blobBody != null) {
+                        if (DownloadEngine.claimBlobUrl(dlUrl)) {
+                            DownloadEngine.enqueueFromStream(
+                                context = context,
+                                url = dlUrl,
+                                suggestedName = blobSuggested,
+                                mimeType = mime,
+                                bodyStream = blobBody,
+                                totalBytes = contentLength,
+                                referer = referer,
+                                settings = settings
+                            )
+                            Toast.makeText(context, "Saving $blobSuggested…", Toast.LENGTH_SHORT).show()
+                            showDownloads = true
+                        } else {
+                            runCatching { blobBody.close() }
+                        }
+                    } else {
+                        // CSP-proof WebExtension FileReader bridge will deliver bytes momentarily!
+                        Toast.makeText(context, "Saving $blobSuggested…", Toast.LENGTH_SHORT).show()
+                    }
+                    return
+                }
+
+                val suggested = parsedName
+                    ?: dlUrl.substringBefore('?').substringBefore('#').substringAfterLast('/').takeIf { it.isNotBlank() && it.length <= 80 }
+                    ?: "download.bin"
+
+                if (dlUrl.startsWith("data:", ignoreCase = true)) {
+                    DownloadEngine.saveDataUriDownload(context, dlUrl, suggested, settings)
+                    Toast.makeText(context, "Saving $suggested…", Toast.LENGTH_SHORT).show()
+                    showDownloads = true
+                    return
+                }
+
+                // Prefer GeckoView's already-authenticated live response.body for files <= 50 MB
+                // or unknown size (fixes one-time tokens, session cookies, .conf, .pdf, .html, etc.)
+                val liveBody = response.body
+                if (liveBody != null && (contentLength <= 0L || contentLength <= 50L * 1024L * 1024L)) {
+                    DownloadEngine.enqueueFromStream(
+                        context = context,
+                        url = dlUrl,
+                        suggestedName = suggested,
+                        mimeType = mime,
+                        bodyStream = liveBody,
+                        totalBytes = contentLength,
+                        referer = referer,
+                        settings = settings
+                    )
+                    Toast.makeText(context, "Downloading $suggested…", Toast.LENGTH_SHORT).show()
+                } else {
+                    runCatching { liveBody?.close() }
+                    DownloadEngine.enqueue(context, dlUrl, suggested, referer, mime, settings)
+                    Toast.makeText(context, "Downloading with ${settings.downloadThreads}x threads…", Toast.LENGTH_SHORT).show()
+                }
                 showDownloads = true
             }
         }
@@ -769,6 +901,13 @@ private fun DayBrowserRoot(
                     }
                 }
                 IconButton(onClick = {
+                    powerToolsTab = 0
+                    powerToolsInitialUri = null
+                    showPowerTools = true
+                }) {
+                    Icon(Icons.Rounded.Build, "Power Tools", tint = palette.gold)
+                }
+                IconButton(onClick = {
                     DayGeckoEngine.refreshAddons()
                     showAddons = true
                 }) {
@@ -871,37 +1010,65 @@ private fun DayBrowserRoot(
                     (curHost.isNotBlank() && hostLabel(m.pageUrl) == curHost && m.pageUrl.substringBefore('?') == curPageUrl.substringBefore('?'))
             }
         }
-        val displayedMedia = if (mediaFilterTab == 0) pageMatches else mediaList
+        val baseList = if (mediaFilterTab == 0) pageMatches else mediaList
+        val mediaOnlyCount = baseList.count { it.isStreamable }
+        val fileOnlyCount = baseList.count { it.isFile }
+        val imageOnlyCount = baseList.count { it.isImage }
+        val displayedMedia = when (grabCategoryTab) {
+            1 -> baseList.filter { it.isStreamable }
+            2 -> baseList.filter { it.isFile }
+            3 -> baseList.filter { it.isImage }
+            else -> baseList
+        }
 
         ModalBottomSheet(onDismissRequest = { showMedia = false }, containerColor = palette.surface) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 26.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Rounded.VideoLibrary, null, tint = palette.gold)
-                        Text("Media Grabber (${displayedMedia.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = palette.ink)
+                        Text("Grabber (${displayedMedia.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = palette.ink)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (curPageUrl.startsWith("http")) {
+                            TextButton(onClick = {
+                                val fallback = activeTab?.title?.replace(Regex("[^A-Za-z0-9._ -]"), "")?.trim()?.take(42).orEmpty()
+                                DownloadEngine.enqueue(
+                                    context = context,
+                                    url = curPageUrl,
+                                    suggestedName = fallback,
+                                    referer = curPageUrl,
+                                    mimeType = "application/octet-stream",
+                                    settings = settings,
+                                    allowHtml = true
+                                )
+                                Toast.makeText(context, "Downloading current page / file…", Toast.LENGTH_SHORT).show()
+                                showMedia = false
+                                showDownloads = true
+                            }) {
+                                Text("Save Page", color = palette.success, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
                         TextButton(onClick = {
                             if (curPageUrl.startsWith("http")) {
                                 DayGeckoEngine.rescanActivePage(curPageUrl)
-                                Toast.makeText(context, "Re-scanning page & scripts…", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Scanning videos, files & images…", Toast.LENGTH_SHORT).show()
                             } else {
                                 Toast.makeText(context, "Open a webpage first", Toast.LENGTH_SHORT).show()
                             }
                         }) {
-                            Text("Rescan", color = palette.gold, fontWeight = FontWeight.Bold)
+                            Text("Rescan", color = palette.gold, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
-                        if (displayedMedia.isNotEmpty()) {
+                        if (baseList.isNotEmpty()) {
                             TextButton(onClick = {
                                 if (mediaFilterTab == 0) DayGeckoEngine.clearForPage(curPageUrl)
                                 else DayGeckoEngine.clearGrabbedMedia()
                             }) {
-                                Text("Clear", color = palette.muted)
+                                Text("Clear", color = palette.muted, fontSize = 12.sp)
                             }
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 6.dp)) {
                     listOf("This Tab (${pageMatches.size})", "All Tabs (${mediaList.size})").forEachIndexed { idx, label ->
                         val sel = mediaFilterTab == idx
                         Surface(
@@ -911,6 +1078,33 @@ private fun DayBrowserRoot(
                             modifier = Modifier.clip(RoundedCornerShape(50)).clickable { mediaFilterTab = idx }
                         ) {
                             Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) palette.gold else palette.muted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
+                        }
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 8.dp)
+                ) {
+                    listOf(
+                        "All (${baseList.size})",
+                        "Video/Audio ($mediaOnlyCount)",
+                        "Files ($fileOnlyCount)",
+                        "Images ($imageOnlyCount)"
+                    ).forEachIndexed { idx, label ->
+                        val sel = grabCategoryTab == idx
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (sel) palette.gold else palette.surfaceElevated,
+                            border = BorderStroke(1.dp, if (sel) palette.gold else palette.border),
+                            modifier = Modifier.clip(RoundedCornerShape(50)).clickable { grabCategoryTab = idx }
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (sel) palette.onGold else palette.muted,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp)
+                            )
                         }
                     }
                 }
@@ -930,9 +1124,9 @@ private fun DayBrowserRoot(
                 if (displayedMedia.isEmpty()) {
                     Text(
                         if (mediaFilterTab == 0) {
-                            "No videos detected on this tab yet.\n\nDay Browser scans HTML, meta tags, scripts, fetch/XHR & HLS master playlists automatically (without mixing other tabs!). Tap Rescan or play for 1 second. (DRM streams cannot be grabbed.)"
+                            "No items detected in this category yet.\n\nDay Browser scans videos, audio, HLS, PDFs, APKs, ZIPs, docs, ebooks, configs & images automatically! Tap Rescan, Save Page, or long-press any link/image on the page."
                         } else {
-                            "No videos grabbed in any tab yet."
+                            "No items grabbed in any tab yet."
                         },
                         fontSize = 13.sp,
                         color = palette.muted,
@@ -941,8 +1135,8 @@ private fun DayBrowserRoot(
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxHeight(0.55f)) {
                         items(displayedMedia, key = { "${it.pageUrl}|${it.url}" }) { m ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
@@ -950,67 +1144,336 @@ private fun DayBrowserRoot(
                                     .border(1.dp, palette.border, RoundedCornerShape(14.dp))
                                     .padding(10.dp)
                             ) {
-                                MediaThumbnail(
-                                    url = m.thumbnailUrl,
-                                    referer = m.referer.ifBlank { m.pageUrl },
-                                    isAudio = m.isAudio,
-                                    palette = palette
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(m.displayName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    val qTag = m.qualityLabel.ifBlank {
-                                        when {
-                                            m.isHls -> "HLS Master"
-                                            m.isDash -> "DASH"
-                                            m.isAudio -> "Audio"
-                                            else -> "Video"
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    MediaThumbnail(
+                                        url = m.thumbnailUrl,
+                                        referer = m.referer.ifBlank { m.pageUrl },
+                                        isAudio = m.isAudio,
+                                        isImage = m.isImage,
+                                        isFile = m.isFile,
+                                        palette = palette
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(m.displayName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        val qTag = m.qualityLabel.ifBlank {
+                                            when {
+                                                m.isHls -> "HLS Master"
+                                                m.isDash -> "DASH"
+                                                m.isImage -> "Image"
+                                                m.isFile -> "File"
+                                                m.isAudio -> "Audio"
+                                                else -> "Video"
+                                            }
+                                        }
+                                        val durTag = if (m.isStreamable) HlsProbe.formatDuration(m.durationSec) else ""
+                                        val sizeTag = if (m.sizeBytes > 0) DownloadEngine.formatBytes(m.sizeBytes) else ""
+                                        val metaLine = listOf(qTag, durTag, sizeTag, hostLabel(m.url)).filter { it.isNotBlank() }.joinToString(" · ")
+                                        Text(
+                                            metaLine,
+                                            fontSize = 11.sp,
+                                            color = if (m.isPreview) palette.muted else if (m.isFile) palette.success else palette.gold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(palette.gold)
+                                            .clickable {
+                                                DownloadEngine.enqueue(
+                                                    context = context,
+                                                    url = m.url,
+                                                    suggestedName = m.displayName,
+                                                    referer = m.referer.ifBlank { m.pageUrl },
+                                                    mimeType = m.mime,
+                                                    settings = settings,
+                                                    origin = m.origin,
+                                                    cookie = m.cookie,
+                                                    thumbnailUrl = m.thumbnailUrl,
+                                                    audioUrl = m.audioUrl,
+                                                    audioMime = m.audioMime,
+                                                    allowHtml = m.isFile
+                                                )
+                                                showMedia = false
+                                                showDownloads = true
+                                            }
+                                            .padding(horizontal = 11.dp, vertical = 8.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Icon(Icons.Rounded.Download, "Download", tint = palette.onGold, modifier = Modifier.size(16.dp))
+                                            Text("DL", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.onGold)
                                         }
                                     }
-                                    val durTag = HlsProbe.formatDuration(m.durationSec)
-                                    val sizeTag = if (m.sizeBytes > 0) DownloadEngine.formatBytes(m.sizeBytes) else ""
-                                    val metaLine = listOf(qTag, durTag, sizeTag, hostLabel(m.url)).filter { it.isNotBlank() }.joinToString(" · ")
-                                    Text(
-                                        metaLine,
-                                        fontSize = 11.sp,
-                                        color = if (m.isPreview) palette.muted else palette.gold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
-                                IconButton(onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Media URL", m.url))
-                                    Toast.makeText(context, "Copied stream URL", Toast.LENGTH_SHORT).show()
-                                }) {
-                                    Icon(Icons.Rounded.ContentCopy, "Copy", tint = palette.muted, modifier = Modifier.size(18.dp))
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(palette.gold)
-                                        .clickable {
-                                            DownloadEngine.enqueue(
-                                                context = context,
-                                                url = m.url,
-                                                suggestedName = m.displayName,
-                                                referer = m.referer.ifBlank { m.pageUrl },
-                                                mimeType = m.mime,
-                                                settings = settings,
-                                                origin = m.origin,
-                                                cookie = m.cookie,
-                                                thumbnailUrl = m.thumbnailUrl,
-                                                audioUrl = m.audioUrl,
-                                                audioMime = m.audioMime
-                                            )
-                                            showMedia = false
-                                            showDownloads = true
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                                // Quick Action Chips tailored to resource type!
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
                                 ) {
-                                    Icon(Icons.Rounded.Download, "Download", tint = palette.onGold, modifier = Modifier.size(18.dp))
+                                    if (m.isStreamable) {
+                                        ActionChip(
+                                            label = "Play Now",
+                                            accent = palette.success,
+                                            palette = palette
+                                        ) {
+                                            val hdrs = buildMap {
+                                                val ref = m.referer.ifBlank { m.pageUrl }
+                                                if (ref.isNotBlank()) put("Referer", ref)
+                                                if (m.origin.isNotBlank()) put("Origin", m.origin)
+                                                if (m.cookie.isNotBlank()) put("Cookie", m.cookie)
+                                            }
+                                            showMedia = false
+                                            playingMedia = PlayingMediaItem(m.displayName, Uri.parse(m.url), hdrs)
+                                        }
+                                        if (m.isVideo) {
+                                            ActionChip(
+                                                label = "Grab MP3",
+                                                accent = palette.gold,
+                                                palette = palette
+                                            ) {
+                                                DownloadEngine.enqueue(
+                                                    context = context,
+                                                    url = m.url,
+                                                    suggestedName = m.displayName.substringBeforeLast('.') + ".mp3",
+                                                    referer = m.referer.ifBlank { m.pageUrl },
+                                                    mimeType = m.mime,
+                                                    settings = settings,
+                                                    origin = m.origin,
+                                                    cookie = m.cookie,
+                                                    thumbnailUrl = m.thumbnailUrl,
+                                                    audioUrl = m.audioUrl,
+                                                    audioMime = m.audioMime,
+                                                    autoExtractMp3 = true
+                                                )
+                                                Toast.makeText(context, "Downloading & converting to MP3…", Toast.LENGTH_SHORT).show()
+                                                showMedia = false
+                                                showDownloads = true
+                                            }
+                                        }
+                                    } else {
+                                        ActionChip(
+                                            label = if (m.isImage) "View Image" else "Open Link",
+                                            accent = palette.success,
+                                            palette = palette
+                                        ) {
+                                            showMedia = false
+                                            createTab(m.url, isPrivate = activeTab?.isPrivate == true)
+                                        }
+                                    }
+                                    ActionChip(
+                                        label = "Copy URL",
+                                        accent = palette.muted,
+                                        palette = palette
+                                    ) {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("URL", m.url))
+                                        Toast.makeText(context, "Copied URL", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // === LONG-PRESS ELEMENT CONTEXT MENU (Links, Images, Video, Audio, Page) ===
+    contextTarget?.let { target ->
+        val isImage = target.type == GeckoSession.ContentDelegate.ContextElement.TYPE_IMAGE
+        val isVideo = target.type == GeckoSession.ContentDelegate.ContextElement.TYPE_VIDEO
+        val isAudio = target.type == GeckoSession.ContentDelegate.ContextElement.TYPE_AUDIO
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+        ModalBottomSheet(onDismissRequest = { contextTarget = null }, containerColor = palette.surface) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 26.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val heading = when {
+                    isVideo -> target.title ?: "Video Element"
+                    isAudio -> target.title ?: "Audio Element"
+                    isImage -> target.altText ?: target.title ?: "Image"
+                    !target.linkUri.isNullOrBlank() -> target.linkText ?: target.title ?: hostLabel(target.linkUri.orEmpty())
+                    else -> target.title ?: "Element Options"
+                }
+                val previewUrl = target.linkUri ?: target.srcUri ?: target.pageUrl
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (isImage && !target.srcUri.isNullOrBlank()) {
+                        MediaThumbnail(
+                            url = target.srcUri.orEmpty(),
+                            referer = target.pageUrl,
+                            isAudio = false,
+                            isImage = true,
+                            palette = palette,
+                            widthDp = 52,
+                            heightDp = 52
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(heading, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (previewUrl.isNotBlank()) {
+                            Text(previewUrl, fontSize = 11.sp, color = palette.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
+                // LINK ACTIONS
+                target.linkUri?.let { link ->
+                    Text("Link", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.gold, modifier = Modifier.padding(top = 4.dp))
+                    ContextActionRow("Open in New Tab", Icons.AutoMirrored.Rounded.OpenInNew, palette.ink, palette) {
+                        contextTarget = null
+                        createTab(link, isPrivate = false)
+                    }
+                    ContextActionRow("Open in Private Tab", Icons.Rounded.VisibilityOff, palette.shieldPurple, palette) {
+                        contextTarget = null
+                        createTab(link, isPrivate = true)
+                    }
+                    ContextActionRow("Download Link (Any File)", Icons.Rounded.Download, palette.success, palette) {
+                        contextTarget = null
+                        val name = target.linkText?.replace(Regex("[^A-Za-z0-9._ -]"), "")?.trim()?.take(42).orEmpty()
+                        val pathName = link.substringBefore('?').substringBefore('#').substringAfterLast('/')
+                        val suggested = if (pathName.contains('.') && pathName.length <= 72) pathName else name
+                        DownloadEngine.enqueue(
+                            context = context,
+                            url = link,
+                            suggestedName = suggested,
+                            referer = target.pageUrl,
+                            mimeType = "application/octet-stream",
+                            settings = settings,
+                            allowHtml = true
+                        )
+                        Toast.makeText(context, "Downloading link…", Toast.LENGTH_SHORT).show()
+                        showDownloads = true
+                    }
+                    ContextActionRow("Copy Link Address", Icons.Rounded.ContentCopy, palette.ink, palette) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Link", link))
+                        Toast.makeText(context, "Copied link", Toast.LENGTH_SHORT).show()
+                        contextTarget = null
+                    }
+                    if (!target.linkText.isNullOrBlank()) {
+                        ContextActionRow("Copy Link Text", Icons.Rounded.ContentCopy, palette.muted, palette) {
+                            cm.setPrimaryClip(ClipData.newPlainText("Text", target.linkText))
+                            Toast.makeText(context, "Copied text", Toast.LENGTH_SHORT).show()
+                            contextTarget = null
+                        }
+                    }
+                    ContextActionRow("Share Link", Icons.Rounded.Share, palette.gold, palette) {
+                        contextTarget = null
+                        runCatching {
+                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, link)
+                            }, "Share link"))
+                        }
+                    }
+                }
+
+                // IMAGE / VIDEO / AUDIO ACTIONS
+                target.srcUri?.let { src ->
+                    val label = when {
+                        isVideo -> "Video"
+                        isAudio -> "Audio"
+                        else -> "Image"
+                    }
+                    Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.gold, modifier = Modifier.padding(top = 4.dp))
+                    if (isVideo || isAudio) {
+                        ContextActionRow("Play in Built-in Player", Icons.Rounded.PlayArrow, palette.success, palette) {
+                            contextTarget = null
+                            playingMedia = PlayingMediaItem(heading, Uri.parse(src), mapOf("Referer" to target.pageUrl))
+                        }
+                    }
+                    ContextActionRow("Download $label", Icons.Rounded.Download, palette.success, palette) {
+                        contextTarget = null
+                        val extMime = when {
+                            isVideo -> "video/mp4"
+                            isAudio -> "audio/mpeg"
+                            else -> "image/jpeg"
+                        }
+                        DownloadEngine.enqueue(
+                            context = context,
+                            url = src,
+                            suggestedName = "",
+                            referer = target.pageUrl,
+                            mimeType = extMime,
+                            settings = settings,
+                            thumbnailUrl = if (isImage) src else "",
+                            allowHtml = false
+                        )
+                        Toast.makeText(context, "Downloading $label…", Toast.LENGTH_SHORT).show()
+                        showDownloads = true
+                    }
+                    if (isVideo) {
+                        ContextActionRow("Grab as MP3 (FFmpeg)", Icons.Rounded.MusicNote, palette.gold, palette) {
+                            contextTarget = null
+                            DownloadEngine.enqueue(
+                                context = context,
+                                url = src,
+                                suggestedName = "",
+                                referer = target.pageUrl,
+                                mimeType = "video/mp4",
+                                settings = settings,
+                                autoExtractMp3 = true
+                            )
+                            Toast.makeText(context, "Downloading & converting to MP3…", Toast.LENGTH_SHORT).show()
+                            showDownloads = true
+                        }
+                    }
+                    ContextActionRow("Open $label in New Tab", Icons.AutoMirrored.Rounded.OpenInNew, palette.ink, palette) {
+                        contextTarget = null
+                        createTab(src, isPrivate = activeTab?.isPrivate == true)
+                    }
+                    ContextActionRow("Copy $label URL", Icons.Rounded.ContentCopy, palette.ink, palette) {
+                        cm.setPrimaryClip(ClipData.newPlainText("$label URL", src))
+                        Toast.makeText(context, "Copied $label URL", Toast.LENGTH_SHORT).show()
+                        contextTarget = null
+                    }
+                    ContextActionRow("Share $label URL", Icons.Rounded.Share, palette.gold, palette) {
+                        contextTarget = null
+                        runCatching {
+                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, src)
+                            }, "Share $label"))
+                        }
+                    }
+                }
+
+                // FALLBACK PAGE ACTIONS when long-pressing empty element
+                if (target.linkUri.isNullOrBlank() && target.srcUri.isNullOrBlank()) {
+                    if (!target.textContent.isNullOrBlank()) {
+                        ContextActionRow("Copy Element Text", Icons.Rounded.ContentCopy, palette.ink, palette) {
+                            cm.setPrimaryClip(ClipData.newPlainText("Text", target.textContent))
+                            Toast.makeText(context, "Copied text", Toast.LENGTH_SHORT).show()
+                            contextTarget = null
+                        }
+                    }
+                    if (target.pageUrl.startsWith("http")) {
+                        ContextActionRow("Download Current Page / File", Icons.Rounded.Download, palette.success, palette) {
+                            contextTarget = null
+                            DownloadEngine.enqueue(
+                                context = context,
+                                url = target.pageUrl,
+                                suggestedName = "",
+                                referer = target.pageUrl,
+                                mimeType = "application/octet-stream",
+                                settings = settings,
+                                allowHtml = true
+                            )
+                            showDownloads = true
+                        }
+                        ContextActionRow("Scan Page in Grabber", Icons.Rounded.VideoLibrary, palette.gold, palette) {
+                            contextTarget = null
+                            DayGeckoEngine.rescanActivePage(target.pageUrl)
+                            mediaFilterTab = 0
+                            grabCategoryTab = 0
+                            showMedia = true
                         }
                     }
                 }
@@ -1023,18 +1486,32 @@ private fun DayBrowserRoot(
         ModalBottomSheet(onDismissRequest = { showDownloads = false }, containerColor = palette.surface) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 26.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Downloads (${downloads.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = palette.ink)
-                        Text("Multi-threaded ${settings.downloadThreads}x engine · Downloads/DayBrowser", fontSize = 11.sp, color = palette.gold)
+                        Text("${settings.downloadThreads}x engine · Auto-remux HLS: ${if (settings.autoRemuxHls) "ON" else "OFF"}", fontSize = 11.sp, color = palette.gold)
                     }
-                    TextButton(onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-                        newDlUrl = if (clip.startsWith("http")) clip else ""
-                        showAddDownloadDialog = true
-                    }) {
-                        Icon(Icons.Rounded.Add, null, tint = palette.gold, modifier = Modifier.size(18.dp))
-                        Text("Add URL", color = palette.gold, fontWeight = FontWeight.Bold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val hasFailed = downloads.any { it.status == DownloadStatus.FAILED && it.url.startsWith("http") }
+                        val hasDone = downloads.any { it.status == DownloadStatus.COMPLETED }
+                        if (hasFailed) {
+                            TextButton(onClick = { DownloadEngine.retryAllFailed(context, settings) }) {
+                                Text("Retry", color = palette.danger, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        if (hasDone) {
+                            TextButton(onClick = { DownloadEngine.clearCompleted() }) {
+                                Text("Clear", color = palette.muted, fontSize = 12.sp)
+                            }
+                        }
+                        TextButton(onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                            newDlUrl = if (clip.startsWith("http")) clip else ""
+                            showAddDownloadDialog = true
+                        }) {
+                            Icon(Icons.Rounded.Add, null, tint = palette.gold, modifier = Modifier.size(18.dp))
+                            Text("URL", color = palette.gold, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1058,10 +1535,15 @@ private fun DayBrowserRoot(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
+                                    val dlIsImg = d.mimeType.startsWith("image/") ||
+                                        Regex("\\.(jpe?g|png|webp|gif|svg|avif|bmp)$", RegexOption.IGNORE_CASE).containsMatchIn(d.fileName)
+                                    val dlIsMedia = FfmpegStudioEngine.isMediaFile(d.fileName, d.mimeType)
                                     MediaThumbnail(
                                         url = d.thumbnailUrl,
                                         referer = d.referer,
-                                        isAudio = d.mimeType.startsWith("audio/"),
+                                        isAudio = d.mimeType.startsWith("audio/") || d.fileName.endsWith(".mp3", true) || d.fileName.endsWith(".m4a", true),
+                                        isImage = dlIsImg,
+                                        isFile = !dlIsMedia && !dlIsImg,
                                         palette = palette,
                                         widthDp = 52,
                                         heightDp = 38
@@ -1071,7 +1553,7 @@ private fun DayBrowserRoot(
                                         Text(d.fileName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         val statusLabel = when (d.status) {
                                             DownloadStatus.DOWNLOADING -> {
-                                                if (d.statusNote.isNotBlank() && d.statusNote.contains("Muxing")) d.statusNote
+                                                if (d.statusNote.isNotBlank() && (d.statusNote.contains("Muxing") || d.statusNote.contains("Converting") || d.statusNote.contains("Remuxing"))) d.statusNote
                                                 else {
                                                     val spd = if (d.speedBytesPerSec > 0) "${DownloadEngine.formatBytes(d.speedBytesPerSec)}/s" else "Connecting…"
                                                     val prefix = if (d.statusNote.isNotBlank()) "${d.statusNote} · " else ""
@@ -1100,6 +1582,93 @@ private fun DayBrowserRoot(
                                     }
                                     IconButton(onClick = { DownloadEngine.remove(context, d.id) }) {
                                         Icon(Icons.Rounded.Delete, "Delete", tint = palette.muted, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (d.status == DownloadStatus.COMPLETED && d.savedUri != null) {
+                                    val savedUri = d.savedUri
+                                    val isMedia = FfmpegStudioEngine.isMediaFile(d.fileName, d.mimeType)
+                                    val isVideo = FfmpegStudioEngine.isVideoFile(d.fileName, d.mimeType)
+                                    val isRemuxable = FfmpegStudioEngine.isRemuxableVideo(d.fileName, d.mimeType)
+                                    val isArchive = FfmpegStudioEngine.isArchiveFile(d.fileName)
+                                    val isBusy = busyToolTaskId == d.id
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                                    ) {
+                                        if (isBusy) {
+                                            CircularProgressIndicator(strokeWidth = 2.dp, color = palette.gold, modifier = Modifier.size(18.dp).padding(end = 4.dp))
+                                        }
+                                        if (isMedia) {
+                                            ActionChip("Play", palette.success, palette) {
+                                                playingMedia = PlayingMediaItem(d.fileName, savedUri)
+                                            }
+                                        }
+                                        if (isVideo && !d.fileName.endsWith(".mp3", true)) {
+                                            ActionChip(if (isBusy) "Working…" else "MP3", palette.gold, palette) {
+                                                if (!isBusy) {
+                                                    busyToolTaskId = d.id
+                                                    Toast.makeText(context, "Extracting MP3…", Toast.LENGTH_SHORT).show()
+                                                    scope.launch {
+                                                        FfmpegStudioEngine.runOperation(context, savedUri, StudioOperation.EXTRACT_MP3)
+                                                            .onSuccess { res -> Toast.makeText(context, "Saved ${res.fileName}", Toast.LENGTH_LONG).show() }
+                                                            .onFailure { err -> Toast.makeText(context, err.message ?: "MP3 failed", Toast.LENGTH_LONG).show() }
+                                                        busyToolTaskId = null
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (isRemuxable) {
+                                            ActionChip("To MP4", palette.gold, palette) {
+                                                if (!isBusy) {
+                                                    busyToolTaskId = d.id
+                                                    Toast.makeText(context, "Remuxing to MP4…", Toast.LENGTH_SHORT).show()
+                                                    scope.launch {
+                                                        FfmpegStudioEngine.runOperation(context, savedUri, StudioOperation.REMUX_MP4)
+                                                            .onSuccess { res -> Toast.makeText(context, "Saved ${res.fileName}", Toast.LENGTH_LONG).show() }
+                                                            .onFailure { err -> Toast.makeText(context, err.message ?: "Remux failed", Toast.LENGTH_LONG).show() }
+                                                        busyToolTaskId = null
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (isMedia) {
+                                            ActionChip("Trim/GIF", palette.ink, palette) {
+                                                powerToolsTab = 0
+                                                powerToolsInitialUri = savedUri
+                                                showDownloads = false
+                                                showPowerTools = true
+                                            }
+                                        }
+                                        if (isArchive) {
+                                            ActionChip("Unzip", palette.gold, palette) {
+                                                if (!isBusy) {
+                                                    busyToolTaskId = d.id
+                                                    scope.launch {
+                                                        ArchiveTool.extract(context, savedUri)
+                                                            .onSuccess { res -> Toast.makeText(context, "Extracted ${res.fileCount} files to ${res.outputDirLabel}", Toast.LENGTH_LONG).show() }
+                                                            .onFailure { err -> Toast.makeText(context, err.message ?: "Unzip failed", Toast.LENGTH_LONG).show() }
+                                                        busyToolTaskId = null
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ActionChip("Vault", palette.shieldPurple, palette) {
+                                            scope.launch {
+                                                VaultManager.importFromUri(context, savedUri)
+                                                    .onSuccess { Toast.makeText(context, "Locked in Vault: ${it.originalName}", Toast.LENGTH_SHORT).show() }
+                                                    .onFailure { Toast.makeText(context, it.message ?: "Vault import failed", Toast.LENGTH_SHORT).show() }
+                                            }
+                                        }
+                                        ActionChip("QR Share", palette.muted, palette) {
+                                            LanShareServer.startSharing(context, savedUri)
+                                                .onSuccess {
+                                                    powerToolsTab = 2
+                                                    powerToolsInitialUri = null
+                                                    showDownloads = false
+                                                    showPowerTools = true
+                                                }
+                                                .onFailure { Toast.makeText(context, it.message ?: "Share failed", Toast.LENGTH_SHORT).show() }
+                                        }
                                     }
                                 }
                                 if (d.status == DownloadStatus.DOWNLOADING && d.totalBytes > 0) {
@@ -1388,8 +1957,38 @@ private fun DayBrowserRoot(
                     onUpdateSettings(settings.copy(proxyHost = proxyHostDraft.trim().ifBlank { "127.0.0.1" }, proxyPort = port))
                     Toast.makeText(context, "Saved proxy (restart app to apply in GeckoView)", Toast.LENGTH_SHORT).show()
                 }) { Text("Save Proxy Settings", color = palette.gold, fontWeight = FontWeight.Bold) }
+
             }
         }
+    }
+
+    // === POWER TOOLS (FFMPEG STUDIO + VAULT + WI-FI QR SHARE + ARCHIVE) ===
+    if (showPowerTools) {
+        PowerToolsSheet(
+            palette = palette,
+            initialTab = powerToolsTab,
+            initialUri = powerToolsInitialUri,
+            onDismiss = {
+                showPowerTools = false
+                powerToolsInitialUri = null
+            },
+            onPlayMedia = { title, uri ->
+                showPowerTools = false
+                powerToolsInitialUri = null
+                playingMedia = PlayingMediaItem(title, uri)
+            }
+        )
+    }
+
+    // === BUILT-IN MEDIA3 / EXOPLAYER FULLSCREEN PLAYER ===
+    playingMedia?.let { pm ->
+        MediaPlayerDialog(
+            title = pm.title,
+            uri = pm.uri,
+            headers = pm.headers,
+            palette = palette,
+            onDismiss = { playingMedia = null }
+        )
     }
 
     // === BOOKMARKS & HISTORY SHEET ===
@@ -1476,8 +2075,8 @@ private fun DayBrowserRoot(
                 Text("Version ${BuildConfig.VERSION_NAME} · GeckoView 136 (arm64)", fontSize = 12.sp, color = palette.gold)
 
                 SettingSwitch(
-                    if (settings.darkMode) "Royal Gold Dark Mode" else "Champagne Sovereign Light",
-                    "Toggle between obsidian gold & parchment gold",
+                    if (settings.darkMode) "Royal Gold (Dark)" else "Champagne Parchment (Light)",
+                    "Signature Great Love Sovereign theme · Instant toggle",
                     settings.darkMode,
                     palette
                 ) { onUpdateSettings(settings.copy(darkMode = it)) }
@@ -1510,6 +2109,15 @@ private fun DayBrowserRoot(
 
                 SettingSwitch("Wi-Fi Only Downloads", "Pause downloads when on mobile data", settings.wifiOnlyDownloads, palette) {
                     onUpdateSettings(settings.copy(wifiOnlyDownloads = it))
+                }
+
+                SettingSwitch(
+                    "Auto-remux HLS (.ts → .mp4)",
+                    "Automatically convert HLS streams to fast-seek MP4 via FFmpeg",
+                    settings.autoRemuxHls,
+                    palette
+                ) {
+                    onUpdateSettings(settings.copy(autoRemuxHls = it))
                 }
 
                 // GitHub & Check for Updates
@@ -1605,18 +2213,27 @@ private fun DayHomeScreen(
             .padding(horizontal = 20.dp)
             .verticalScroll(rememberScrollState())
     ) {
-        Spacer(Modifier.height(34.dp))
-        // Sovereign Gold Crown Emblem
+        Spacer(Modifier.height(28.dp))
+        // Aesthetic Sovereign Portrait Medallion (Royal Gold gradient ring)
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(74.dp)
-                .clip(RoundedCornerShape(24.dp))
+                .size(104.dp)
+                .clip(CircleShape)
                 .background(Brush.linearGradient(listOf(palette.gold, palette.goldDeep)))
+                .padding(3.dp)
         ) {
-            Text("♛", fontSize = 36.sp, color = palette.onGold)
+            Image(
+                painter = painterResource(id = R.drawable.sovereign_avatar),
+                contentDescription = "Great Love Sovereign",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .border(2.dp, palette.bg, CircleShape)
+            )
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
         Text("Day Browser", fontWeight = FontWeight.ExtraBold, fontSize = 28.sp, color = palette.ink)
         Spacer(Modifier.height(4.dp))
         Surface(
@@ -1625,16 +2242,16 @@ private fun DayHomeScreen(
             border = BorderStroke(1.dp, palette.gold.copy(alpha = 0.5f))
         ) {
             Text(
-                "GREAT LOVE SOVEREIGN EDITION",
+                "GREAT LOVE SOVEREIGN",
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.2.sp,
+                letterSpacing = 1.6.sp,
                 color = palette.gold,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
         }
 
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(16.dp))
 
         // Live Stats Row
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1686,6 +2303,8 @@ private fun MediaThumbnail(
     referer: String,
     isAudio: Boolean,
     palette: DayPalette,
+    isImage: Boolean = false,
+    isFile: Boolean = false,
     widthDp: Int = 64,
     heightDp: Int = 44
 ) {
@@ -1700,7 +2319,7 @@ private fun MediaThumbnail(
         modifier = Modifier
             .size(width = widthDp.dp, height = heightDp.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(palette.goldSoft)
+            .background(if (isFile) palette.success.copy(alpha = 0.14f) else palette.goldSoft)
             .border(0.5.dp, palette.border, RoundedCornerShape(10.dp))
     ) {
         val loaded = bmp
@@ -1713,11 +2332,41 @@ private fun MediaThumbnail(
             )
         } else {
             Icon(
-                if (isAudio) Icons.Rounded.Download else Icons.Rounded.VideoLibrary,
+                when {
+                    isFile -> Icons.Rounded.Description
+                    isImage -> Icons.Rounded.Image
+                    isAudio -> Icons.Rounded.MusicNote
+                    else -> Icons.Rounded.VideoLibrary
+                },
                 contentDescription = null,
-                tint = palette.gold,
+                tint = if (isFile) palette.success else palette.gold,
                 modifier = Modifier.size(20.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun ContextActionRow(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Color,
+    palette: DayPalette,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = palette.surfaceElevated,
+        border = BorderStroke(1.dp, palette.border),
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            Icon(icon, null, tint = accent, modifier = Modifier.size(19.dp))
+            Text(label, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
         }
     }
 }
@@ -1734,6 +2383,24 @@ private fun StatCard(label: String, value: String, palette: DayPalette, modifier
             Text(value, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, color = palette.gold)
             Text(label, fontSize = 11.sp, color = palette.muted)
         }
+    }
+}
+
+@Composable
+private fun ActionChip(label: String, accent: Color, palette: DayPalette, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = accent.copy(alpha = 0.14f),
+        border = BorderStroke(0.8.dp, accent.copy(alpha = 0.55f)),
+        modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onClick)
+    ) {
+        Text(
+            label,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = accent,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+        )
     }
 }
 

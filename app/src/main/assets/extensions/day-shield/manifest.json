@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Day Shield & Media Grabber",
-  "version": "1.0.0",
+  "version": "1.5.0",
   "description": "Built-in ad/tracker blocker, cookie suppressor, and real-time media stream grabber for Day Browser.",
   "browser_specific_settings": {
     "gecko": {
